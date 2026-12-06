@@ -1,7 +1,12 @@
 [graph]
+# Audit the architecture the released artifacts target. Add a triple here (and
+# to CI) before shipping a package built for it.
 targets = ["x86_64-unknown-linux-gnu"]
 
 [advisories]
+# A yanked crate in the tree must block a release: it is a version its author
+# withdrew, and with `--locked` it would ship. The default is only `warn`.
+yanked = "deny"
 ignore = []
 
 [licenses]
@@ -22,11 +27,10 @@ ignore = false
 
 [bans]
 multiple-versions = "warn"
-# Every inherited dependency is pinned by the workspace table. cargo-deny
-# 0.19 diagnoses `workspace = true` as a wildcard even when that entry has an
-# exact version or path, so the source-of-truth entries are audited
-# instead of rejecting their inherited uses.
-wildcards = "allow"
+# Every inherited dependency is pinned by the workspace table, and
+# `wildcards` is left at its default so a `"*"` requirement is still caught.
+# (cargo-deny 0.20 resolves `workspace = true` to the workspace entry before
+# this lint, so the inherited uses no longer diagnose as wildcards.)
 highlight = "all"
 workspace-default-features = "allow"
 external-default-features = "allow"

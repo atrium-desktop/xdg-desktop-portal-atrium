@@ -151,6 +151,7 @@ impl AppChooserIface {
 
         atrium_portal_request::dispatch(
             &self.conn,
+            &self.callers,
             &self.tracker,
             &path,
             "choose",

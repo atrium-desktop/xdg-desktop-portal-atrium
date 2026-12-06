@@ -47,6 +47,15 @@ const MAX_TITLE_CHARS: usize = 256;
 const MAX_BODY_BYTES: usize = 4 * 1024;
 const MAX_IDS_PER_APP: usize = 64;
 const MAX_TOTAL_IDS: usize = 256;
+/// Deliveries allowed in flight at once.
+///
+/// Each delivery owns one thread and one compositor connection for up to the
+/// IPC timeout, so the count is what bounds threads and descriptors. It is
+/// checked *before* the thread is spawned: the queue caps below are about
+/// retained ids, not about work in flight, and enforcing them afterwards would
+/// let a burst spawn an unbounded number of threads that then all wait on the
+/// same compositor.
+const MAX_IN_FLIGHT_DELIVERIES: usize = 8;
 
 /// The served notification interface.
 pub(crate) struct NotificationIface {
@@ -55,6 +64,19 @@ pub(crate) struct NotificationIface {
     pub(crate) callers: Arc<atrium_portal_request::CallerGuard>,
     /// Live-id bookkeeping for the spec's per-application and global caps.
     live: std::sync::Arc<std::sync::Mutex<LiveNotifications>>,
+    /// Deliveries currently in flight, bounded by
+    /// [`MAX_IN_FLIGHT_DELIVERIES`].
+    in_flight: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+}
+
+/// Decrements the in-flight delivery count however the delivery ends,
+/// including on a panic in the delivery thread.
+struct InFlightGuard(std::sync::Arc<std::sync::atomic::AtomicUsize>);
+
+impl Drop for InFlightGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+    }
 }
 
 impl NotificationIface {
@@ -62,7 +84,11 @@ impl NotificationIface {
         live: std::sync::Arc<std::sync::Mutex<LiveNotifications>>,
         callers: Arc<atrium_portal_request::CallerGuard>,
     ) -> Self {
-        Self { live, callers }
+        Self {
+            live,
+            callers,
+            in_flight: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+        }
     }
 }
 
@@ -85,15 +111,42 @@ impl NotificationIface {
         log::info!("portal: AddNotification for '{app_id}' id '{id}'");
         let parsed =
             parse_notification(app_id, id, &notification).map_err(zbus::fdo::Error::InvalidArgs)?;
+        // Reserve a delivery slot *before* spawning: the thread and its
+        // compositor connection are what must be bounded, and `AddNotification`
+        // returns nothing to report a refusal to, so exceeding the bound is
+        // logged and dropped the way a full id queue already is.
+        if self
+            .in_flight
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel)
+            >= MAX_IN_FLIGHT_DELIVERIES
+        {
+            self.in_flight
+                .fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+            log::warn!(
+                "portal: {MAX_IN_FLIGHT_DELIVERIES} notification deliveries are already in \
+                 flight; dropping id '{id}'"
+            );
+            return Ok(());
+        }
         let live = std::sync::Arc::clone(&self.live);
+        let in_flight = std::sync::Arc::clone(&self.in_flight);
         // AddNotification has no error return, so the compositor round-trip
         // runs on a short-lived thread: a wedged compositor must not stall a
         // zbus executor thread that other interfaces share.
         std::thread::Builder::new()
             .name("atrium-portal-notify".to_owned())
-            .spawn(move || deliver(&live, parsed))
+            .spawn(move || {
+                let _reserved = InFlightGuard(in_flight);
+                deliver(&live, parsed);
+            })
             .map(|_| ())
-            .map_err(|error| zbus::fdo::Error::Failed(format!("notify thread: {error}")))
+            .map_err(|error| {
+                // The reservation is released by the guard the thread never
+                // took ownership of; undo it here.
+                self.in_flight
+                    .fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+                zbus::fdo::Error::Failed(format!("notify thread: {error}"))
+            })
     }
 
     async fn remove_notification(

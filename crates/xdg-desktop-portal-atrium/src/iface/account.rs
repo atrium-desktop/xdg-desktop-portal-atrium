@@ -76,6 +76,7 @@ impl AccountIface {
 
         atrium_portal_request::dispatch(
             &self.conn,
+            &self.callers,
             &self.tracker,
             &path,
             "get_user_information",

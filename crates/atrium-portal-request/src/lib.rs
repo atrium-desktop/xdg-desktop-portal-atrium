@@ -73,13 +73,31 @@ impl RequestTracker {
 
 /// The served request object. The portal spec gives it only `Close`.
 struct RequestIface {
+    /// Admission: only the portal frontend may call a private backend.
+    ///
+    /// `Close` is not a harmless no-op to leave open. It cancels the request
+    /// it names, so an unadmitted peer could dismiss another application's
+    /// consent dialog or abandon its FileChooser. Request handles are built by
+    /// the frontend from the client's own token
+    /// (`/…/request/<sender>/<token>`), i.e. they are guessable, so this is a
+    /// targeted denial of service rather than a theoretical one.
+    callers: Arc<crate::CallerGuard>,
     path: String,
     tracker: Arc<Mutex<RequestTracker>>,
 }
 
 #[zbus::interface(name = "org.freedesktop.impl.portal.Request")]
 impl RequestIface {
-    async fn close(&self) -> zbus::fdo::Result<()> {
+    async fn close(
+        &self,
+        #[zbus(header)] header: zbus::message::Header<'_>,
+    ) -> zbus::fdo::Result<()> {
+        // Admission first, exactly as the Inhibit request object does: the
+        // sender is the bus-assigned unique name behind the well-known frontend
+        // name, so it cannot be forged by the caller.
+        self.callers
+            .admit(header.sender().map(|sender| sender.as_str()))
+            .map_err(zbus::fdo::Error::from)?;
         log::info!("portal: request {} closed by client", self.path);
         sync::lock(&self.tracker, "request tracker").mark_closed(&self.path);
         Ok(())
@@ -91,6 +109,7 @@ impl RequestIface {
 /// opportunity to share cancellation state between calls.
 pub async fn register(
     conn: &zbus::Connection,
+    callers: &Arc<CallerGuard>,
     tracker: &Arc<Mutex<RequestTracker>>,
     path: &str,
 ) -> zbus::fdo::Result<()> {
@@ -102,6 +121,7 @@ pub async fn register(
         .at(
             path,
             RequestIface {
+                callers: Arc::clone(callers),
                 path: path.to_string(),
                 tracker: Arc::clone(tracker),
             },
@@ -149,13 +169,14 @@ pub async fn finish(conn: &zbus::Connection, tracker: &Arc<Mutex<RequestTracker>
 /// refusal this helper reports.
 pub async fn dispatch<J>(
     conn: &zbus::Connection,
+    callers: &Arc<CallerGuard>,
     tracker: &Arc<Mutex<RequestTracker>>,
     path: &str,
     worker: &'static str,
     jobs: &std::sync::mpsc::SyncSender<J>,
     job: impl FnOnce(ResponseSender) -> J,
 ) -> zbus::fdo::Result<PortalResponse> {
-    register(conn, tracker, path).await?;
+    register(conn, callers, tracker, path).await?;
     let (reply, response) = async_channel::bounded(1);
     let queued = jobs.try_send(job(reply));
     if let Err(std::sync::mpsc::TrySendError::Full(_)) = queued {
@@ -181,6 +202,15 @@ mod tests {
     use std::io::{BufRead as _, BufReader};
     use std::process::{Child, Command, Stdio};
 
+    /// A message whose header carries `sender`, so `Close` can be called
+    /// exactly the way zbus dispatch calls it.
+    fn from_sender(sender: &str) -> zbus::Message {
+        zbus::Message::method_call("/org/freedesktop/portal/desktop", "Close")
+            .sender(sender)
+            .build(&())
+            .expect("build a method-call message")
+    }
+
     #[test]
     fn tracker_records_and_forgets_closes() {
         let mut tracker = RequestTracker::default();
@@ -195,14 +225,45 @@ mod tests {
     #[test]
     fn close_marks_the_request_closed() {
         let tracker = Arc::new(Mutex::new(RequestTracker::default()));
+        let callers = CallerGuard::new();
+        callers.observe_owner(Some(":1.5"));
         let iface = RequestIface {
+            callers: Arc::clone(&callers),
             path: "/r/1".to_string(),
             tracker: Arc::clone(&tracker),
         };
         // Close is only meaningful while the request is served.
         sync::lock(&tracker, "test tracker").activate("/r/1");
-        zbus::block_on(iface.close()).expect("Close answers Ok");
+        zbus::block_on(iface.close(from_sender(":1.5").header())).expect("Close answers Ok");
         assert!(sync::lock(&tracker, "test tracker").was_closed("/r/1"));
+    }
+
+    /// `Close` cancels the request it names, so a peer that is not the frontend
+    /// must not be able to send it: the request handles the frontend mints are
+    /// derived from the client's own token, i.e. they are guessable, which
+    /// would otherwise turn into a targeted denial of service against another
+    /// application's prompt.
+    #[test]
+    fn close_refuses_a_peer_that_is_not_the_frontend() {
+        let tracker = Arc::new(Mutex::new(RequestTracker::default()));
+        let callers = CallerGuard::new();
+        callers.observe_owner(Some(":1.5"));
+        let iface = RequestIface {
+            callers: Arc::clone(&callers),
+            path: "/r/1".to_string(),
+            tracker: Arc::clone(&tracker),
+        };
+        sync::lock(&tracker, "test tracker").activate("/r/1");
+        let refusal = zbus::block_on(iface.close(from_sender(":1.9").header()))
+            .expect_err("an ordinary peer must not be able to cancel a request");
+        assert!(
+            refusal.to_string().contains("AccessDenied"),
+            "the refusal is a D-Bus access denial, got: {refusal}"
+        );
+        assert!(
+            !sync::lock(&tracker, "test tracker").was_closed("/r/1"),
+            "a refused Close must not mark the request"
+        );
     }
 
     #[test]
@@ -292,6 +353,15 @@ mod tests {
         zbus::block_on(async { builder.build().await }).expect("connect to the private bus")
     }
 
+    /// A guard that admits exactly one peer, so a `Close` from it would pass
+    /// admission. These tests exercise the request-object plumbing, not the
+    /// boundary (which `caller.rs` and `tests/admission.rs` cover).
+    fn admitted() -> Arc<CallerGuard> {
+        let guard = CallerGuard::new();
+        guard.observe_owner(Some(":1.5"));
+        guard
+    }
+
     #[test]
     fn duplicate_register_at_the_same_handle_is_an_error() {
         let Some(bus) = private_bus() else {
@@ -300,8 +370,9 @@ mod tests {
         };
         let conn = connect(&bus);
         let tracker = Arc::new(Mutex::new(RequestTracker::default()));
-        zbus::block_on(register(&conn, &tracker, "/r/dup")).expect("first register succeeds");
-        let error = zbus::block_on(register(&conn, &tracker, "/r/dup"))
+        zbus::block_on(register(&conn, &admitted(), &tracker, "/r/dup"))
+            .expect("first register succeeds");
+        let error = zbus::block_on(register(&conn, &admitted(), &tracker, "/r/dup"))
             .expect_err("a duplicate handle is a protocol error");
         assert!(
             error.to_string().contains("already active"),
@@ -317,7 +388,8 @@ mod tests {
         };
         let conn = connect(&bus);
         let tracker = Arc::new(Mutex::new(RequestTracker::default()));
-        zbus::block_on(register(&conn, &tracker, "/r/fin")).expect("register succeeds");
+        zbus::block_on(register(&conn, &admitted(), &tracker, "/r/fin"))
+            .expect("register succeeds");
         sync::lock(&tracker, "test tracker").mark_closed("/r/fin");
         zbus::block_on(finish(&conn, &tracker, "/r/fin"));
         assert!(
@@ -325,7 +397,8 @@ mod tests {
             "finish drops the cancellation marker"
         );
         // The object is gone from the server, so the handle is free again.
-        zbus::block_on(register(&conn, &tracker, "/r/fin")).expect("the handle is reusable");
+        zbus::block_on(register(&conn, &admitted(), &tracker, "/r/fin"))
+            .expect("the handle is reusable");
     }
 
     /// The job every dispatch test sends: the path it came with, so the
@@ -369,17 +442,24 @@ mod tests {
                 .send_blocking((0, std::collections::HashMap::new()))
                 .expect("the reply sends");
         });
-        let response = zbus::block_on(dispatch(&conn, &tracker, "/r/ok", "probe", &tx, |reply| {
-            ProbeJob {
+        let response = zbus::block_on(dispatch(
+            &conn,
+            &admitted(),
+            &tracker,
+            "/r/ok",
+            "probe",
+            &tx,
+            |reply| ProbeJob {
                 path: "/r/ok".to_string(),
                 reply,
-            }
-        }))
+            },
+        ))
         .expect("a answered dispatch succeeds");
         handle.join().expect("worker thread");
         assert_eq!(response.0, 0);
         // The request object is gone: the handle is reusable.
-        zbus::block_on(register(&conn, &tracker, "/r/ok")).expect("the handle is reusable");
+        zbus::block_on(register(&conn, &admitted(), &tracker, "/r/ok"))
+            .expect("the handle is reusable");
     }
 
     #[test]
@@ -400,6 +480,7 @@ mod tests {
         let tracker = Arc::new(Mutex::new(RequestTracker::default()));
         let response = zbus::block_on(dispatch(
             &conn,
+            &admitted(),
             &tracker,
             "/r/full",
             "probe",
@@ -413,7 +494,8 @@ mod tests {
         assert_eq!(response.0, 2, "portal code 2 = refused");
         assert!(response.1.is_empty());
         // The request object was removed before answering.
-        zbus::block_on(register(&conn, &tracker, "/r/full")).expect("the handle is reusable");
+        zbus::block_on(register(&conn, &admitted(), &tracker, "/r/full"))
+            .expect("the handle is reusable");
     }
 
     #[test]
@@ -428,6 +510,7 @@ mod tests {
         let tracker = Arc::new(Mutex::new(RequestTracker::default()));
         let error = zbus::block_on(dispatch(
             &conn,
+            &admitted(),
             &tracker,
             "/r/gone",
             "probe",
@@ -460,6 +543,7 @@ mod tests {
         let tracker = Arc::new(Mutex::new(RequestTracker::default()));
         let error = zbus::block_on(dispatch(
             &conn,
+            &admitted(),
             &tracker,
             "/r/drop",
             "probe",

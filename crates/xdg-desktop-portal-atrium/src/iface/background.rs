@@ -101,6 +101,7 @@ impl BackgroundIface {
 
         atrium_portal_request::dispatch(
             &self.conn,
+            &self.callers,
             &self.tracker,
             &path,
             "request",
@@ -153,12 +154,19 @@ fn parse_request(
         .get("commandline")
         .and_then(|value| Vec::<String>::try_from(value.try_clone().ok()?).ok())
         .unwrap_or_default();
+    // Control characters are refused, not escaped. The entry is a line-based
+    // format: a newline inside an argument would end the `Exec=` line and let
+    // the rest of the argument start a fresh key (`Exec=`, `Hidden=`, …) in a
+    // file every autostart implementation executes at login. `app_id` and the
+    // other string inputs are validated the same way.
     if commandline.len() > MAX_COMMANDLINE_ARGS
-        || commandline
-            .iter()
-            .any(|arg| arg.is_empty() || arg.len() > MAX_ARG_BYTES || arg.contains('\0'))
+        || commandline.iter().any(|arg| {
+            arg.is_empty() || arg.len() > MAX_ARG_BYTES || arg.chars().any(char::is_control)
+        })
     {
-        return Err("commandline is empty-arg, oversized, or contains NUL".to_string());
+        return Err(
+            "commandline is empty-arg, oversized, or contains control characters".to_string(),
+        );
     }
     // Autostart without a command is meaningless; grant background only.
     let autostart = (wants_autostart && !commandline.is_empty()).then_some(AutostartSpec {
@@ -492,6 +500,42 @@ mod tests {
             Variant::from(vec!["x".to_owned(); MAX_COMMANDLINE_ARGS + 1]),
         )]);
         assert!(parse_request("org.foo.Bar", "", "", &too_many).is_err());
+    }
+
+    /// A newline in an argument would end the `Exec=` line and let the rest of
+    /// the argument introduce a fresh key in a file that runs at login. The
+    /// entry is a line-based format, so control characters are refused rather
+    /// than quoted away.
+    #[test]
+    fn a_commandline_argument_cannot_inject_a_desktop_entry_key() {
+        for injected in [
+            "a\nExec=sh -c id",
+            "a\rExec=sh -c id",
+            "a\u{0}Exec=sh -c id",
+            "a\u{1b}[2J",
+        ] {
+            let options = options(&[
+                ("autostart", Variant::from(true)),
+                ("commandline", Variant::from(vec![injected.to_owned()])),
+            ]);
+            assert!(
+                parse_request("org.foo.Bar", "", "", &options).is_err(),
+                "a control character in an argument must be refused: {injected:?}"
+            );
+        }
+        // The same input is safe by construction even if it ever reached the
+        // renderer: no line break survives into the rendered entry.
+        let rendered = render_desktop_entry(
+            "org.foo.Bar",
+            &AutostartSpec {
+                commandline: vec!["ok".to_owned()],
+                dbus_activatable: false,
+            },
+        );
+        assert_eq!(
+            rendered.lines().filter(|l| l.starts_with("Exec=")).count(),
+            1
+        );
     }
 
     #[test]

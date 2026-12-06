@@ -253,6 +253,96 @@ fn properties_are_public_and_must_stay_insensitive() {
     }
 }
 
+/// The shared `Request` object must be admission-checked too.
+///
+/// `Close` is not a harmless no-op: it cancels the request it names, so an
+/// unadmitted peer could dismiss another application's consent dialog, abandon
+/// its FileChooser, or short-circuit a pending `RetrieveSecret`. Request
+/// handles are built by the frontend from the client's own token
+/// (`/…/request/<sender>/<token>`), i.e. they are guessable, so this is a
+/// targeted denial of service rather than a theoretical one.
+///
+/// A request object only exists while its call is in flight, so this drives a
+/// real stalled `RetrieveSecret`, then tries the `Close` from a peer that does
+/// not hold the frontend name. The request must survive it and still be
+/// cancellable by the frontend itself.
+#[test]
+fn an_application_cannot_close_another_applications_request() {
+    let Some(bus) = common::private_bus() else {
+        return;
+    };
+    let conn = bus.connect();
+    let data_dir = common::temp_dir("admission-close-data");
+    let runtime_dir = common::temp_dir("admission-close-runtime");
+    let sigil = common::FakeSigil::bind(&runtime_dir, common::FakeSigilResponse::Stall);
+    assert!(sigil.bind_error().is_none(), "fake sigil must bind");
+    let _daemon = KillOnDrop(common::spawn_daemon(&bus, &data_dir, &runtime_dir));
+    common::wait_for_name(&conn, PORTAL);
+    common::claim_frontend(&conn);
+
+    let handle_path = "/org/freedesktop/portal/desktop/request/admission/close";
+    let call_conn = conn.clone();
+    let (read_end, write_end) = common::pipe_pair();
+    let caller = std::thread::spawn(move || {
+        let secret = bus::proxy(&call_conn, PORTAL, DESKTOP_PATH, SECRET_IFACE);
+        let fd: zbus::Fd<'_> = zbus::Fd::from(write_end);
+        let handle = zbus::ObjectPath::try_from(handle_path).expect("request handle path");
+        bus::call::<_, (u32, HashMap<String, zbus::zvariant::OwnedVariant>)>(
+            &secret,
+            "RetrieveSecret",
+            &(
+                handle,
+                "dev.tessera.admission",
+                fd,
+                HashMap::<String, Variant<'_>>::new(),
+            ),
+        )
+    });
+
+    // Wait until the request is parked on the stalled sigil socket, so the
+    // `Request` object is exported and a `Close` would be acted on.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while sigil.observed().is_empty() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "RetrieveSecret never reached fake sigil"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+
+    let attacker = bus.connect();
+    let request = bus::proxy(
+        &attacker,
+        PORTAL,
+        handle_path,
+        "org.freedesktop.impl.portal.Request",
+    );
+    let refusal = bus::try_call::<_, ()>(&request, "Close", &())
+        .expect_err("an application must not be able to cancel another application's request");
+    let text = refusal.to_string();
+    assert!(
+        text.contains("AccessDenied") && text.contains("private backend"),
+        "the refusal must come from admission, got: {text}"
+    );
+
+    // The frontend still can, which proves the refused `Close` did not mark
+    // the request and did not remove the object. `conn` already owns the
+    // frontend name, so closing from it *is* the frontend's own `Close`.
+    let request = bus::proxy(
+        &conn,
+        PORTAL,
+        handle_path,
+        "org.freedesktop.impl.portal.Request",
+    );
+    bus::call::<(), ()>(&request, "Close", &());
+    let (code, _) = caller.join().expect("RetrieveSecret call thread");
+    assert_eq!(code, 1, "the frontend's Close cancels the request");
+
+    drop(read_end);
+    let _ = std::fs::remove_dir_all(&data_dir);
+    let _ = std::fs::remove_dir_all(&runtime_dir);
+}
+
 /// The boundary must not be bypassable by simply taking the frontend's name
 /// first: that name is what a legitimate frontend holds, and a process that
 /// holds it has the same authority a real frontend does. This test documents

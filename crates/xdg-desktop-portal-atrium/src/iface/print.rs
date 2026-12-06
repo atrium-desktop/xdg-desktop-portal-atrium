@@ -99,7 +99,7 @@ impl PrintIface {
             return Ok((2, HashMap::new()));
         }
 
-        atrium_portal_request::register(&self.conn, &self.tracker, &path).await?;
+        atrium_portal_request::register(&self.conn, &self.callers, &self.tracker, &path).await?;
         let response = prepare(app_id, settings, page_setup);
         atrium_portal_request::finish(&self.conn, &self.tracker, &path).await;
         response
@@ -138,6 +138,7 @@ impl PrintIface {
 
         atrium_portal_request::dispatch(
             &self.conn,
+            &self.callers,
             &self.tracker,
             &path,
             "print",
@@ -296,16 +297,63 @@ fn spool_fd(fd: OwnedFd, dir: &Path) -> Result<PathBuf, String> {
     Ok(path)
 }
 
-/// Submit the spool file to the default printer and wait for the queue
-/// submission. `lp` exits once the job is queued, so the wait is short.
+/// How long `lp` may take to queue the job before it is terminated.
+///
+/// `lp` is a CUPS client: with an unreachable or wedged scheduler it blocks on
+/// its own connect/read timeouts, which are minutes long and not ours. The
+/// worker must not park for that long, or `MAX_ACTIVE_PRINT_REQUESTS` broken
+/// CUPS configurations exhaust the print workers — and the spool files stay on
+/// disk until each call returns.
+const LP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// Submit the spool file to the default printer, bounded by [`LP_TIMEOUT`].
 fn submit(lp: &str, title: &str, file: &Path) -> Result<(), String> {
-    let status = std::process::Command::new(lp)
+    submit_within(lp, title, file, LP_TIMEOUT)
+}
+
+/// Submit the spool file to the default printer and wait for the queue
+/// submission, bounded by `budget`.
+///
+/// `lp` exits once the job is queued, so the wait is normally short. A
+/// submission that outlives the bound is killed and reaped (a zombie would
+/// otherwise outlive the request) and reported as a failure: whether the job
+/// reached the queue is unknown, and answering success would be a lie. With an
+/// unreachable or wedged scheduler `lp` blocks on its own connect/read
+/// timeouts, which are minutes long and not ours, so the bound is what keeps
+/// `MAX_ACTIVE_PRINT_REQUESTS` broken configurations from parking every print
+/// worker (and keeping their spool files alive) forever.
+fn submit_within(
+    lp: &str,
+    title: &str,
+    file: &Path,
+    budget: std::time::Duration,
+) -> Result<(), String> {
+    let mut child = std::process::Command::new(lp)
         .args(lp_argv(title, file))
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
-        .status()
+        .spawn()
         .map_err(|error| format!("could not run {lp}: {error}"))?;
+    let deadline = std::time::Instant::now() + budget;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) if std::time::Instant::now() < deadline => {
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            Ok(None) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!("{lp} did not answer within {budget:?}"));
+            }
+            Err(error) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!("could not wait for {lp}: {error}"));
+            }
+        }
+    };
     if status.success() {
         Ok(())
     } else {
@@ -464,6 +512,43 @@ mod tests {
                 std::ffi::OsString::from("/tmp/spool.ps"),
             ]
         );
+    }
+
+    /// A wedged `lp` must not park the print worker: the wait is bounded, the
+    /// child is killed and reaped, and the request answers 2 rather than
+    /// claiming a job was queued.
+    #[test]
+    fn a_wedged_lp_is_bounded_and_reaped() {
+        use std::io::Write as _;
+        use std::os::unix::fs::PermissionsExt as _;
+        // A client that ignores its arguments and never exits, which is what a
+        // wedged scheduler makes the real `lp` look like.
+        let dir = std::env::temp_dir().join(format!("tessera-print-hang-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let client = dir.join("wedged-lp");
+        let mut file = std::fs::File::create(&client).unwrap();
+        file.write_all(b"#!/bin/sh\nexec sleep 30\n").unwrap();
+        drop(file);
+        std::fs::set_permissions(&client, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        let started = std::time::Instant::now();
+        let error = submit_within(
+            client.to_str().unwrap(),
+            "title",
+            Path::new("/dev/null"),
+            std::time::Duration::from_millis(250),
+        )
+        .expect_err("a client that never exits must hit the bound");
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < std::time::Duration::from_secs(5),
+            "the wait must be bounded by the budget, took {elapsed:?}"
+        );
+        assert!(
+            error.contains("did not answer"),
+            "a timed-out submission is reported as such, got: {error}"
+        );
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]

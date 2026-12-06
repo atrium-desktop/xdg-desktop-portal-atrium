@@ -1,13 +1,36 @@
 #!/bin/sh
 set -eu
 
-added_lines=$(git diff --cached --unified=0 -- Cargo.toml Cargo.lock .cargo ':glob:**/Cargo.toml' |
+# Portal builds must stay independent of the companion source repositories.
+# AGENTS.md forbids Tessera internal crates, Tessera/arca/sigil Git
+# dependencies, sibling-path patches, and companion registry dependencies. The
+# check covers every manifest a dependency can be introduced through, and
+# inspects the added lines so an unrelated line in the same file cannot trip it.
+added_lines=$(git diff --cached --unified=0 -- \
+    Cargo.toml Cargo.lock .cargo ':glob:**/Cargo.toml' |
     sed -n 's/^+//p')
 
+rejected=no
+# A Git source pointing at a companion repository (any owner, any scheme).
 if printf '%s\n' "$added_lines" |
-    grep -Eq 'aegis-shell/tessera|path[[:space:]]*=[[:space:]]*"\.\./(tessera|arca|sigil)'; then
+    grep -Eq 'git[[:space:]]*=[[:space:]]*"[^"]*(tessera|arca|sigil)'; then
+    rejected=yes
+fi
+# A sibling-path dependency on a companion checkout.
+if printf '%s\n' "$added_lines" |
+    grep -Eq 'path[[:space:]]*=[[:space:]]*"\.\./(tessera|arca|sigil)'; then
+    rejected=yes
+fi
+# A registry dependency on a Tessera internal crate.
+if printf '%s\n' "$added_lines" |
+    grep -Eq '(^|[^a-zA-Z0-9_-])tessera[-_][a-zA-Z0-9_-]+[[:space:]]*=' ; then
+    rejected=yes
+fi
+
+if [ "$rejected" = yes ]; then
     printf '%s\n' \
         "Portal builds must not depend on companion source repositories (tessera, arca, sigil)." \
-        "Use Portal-owned wire projections or runtime binary contracts instead."
+        "Use Portal-owned wire projections (atrium-portal-ipc, atrium-arca-contract) and the" \
+        "runtime binary contracts instead."
     exit 1
 fi

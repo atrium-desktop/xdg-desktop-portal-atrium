@@ -88,9 +88,28 @@ jobs:
           test -x stage/usr/libexec/xdg-desktop-portal-atrium
           grep -Fx 'Exec=/usr/libexec/xdg-desktop-portal-atrium' \
             stage/usr/share/dbus-1/services/org.freedesktop.impl.portal.desktop.atrium.service
-          test -z "$(find stage -path '*pam*' -print -quit)"
+          # The frontend discovers the backend through this file; without it
+          # nothing routes to atrium at all.
+          test -f stage/usr/share/xdg-desktop-portal/portals/atrium.portal
           test -f stage/usr/share/xdg-desktop-portal/tessera-portals.conf
           test -f stage/usr/share/xdg-desktop-portal/atrium-portals.conf
+          # No surviving template placeholder, and no unsubstituted path.
+          ! grep -rq '@[a-zA-Z_][a-zA-Z0-9_]*@' stage/usr/share
+          # The file modes a package is installed with, asserted rather than
+          # assumed: `install -D` alone inherits the build host's umask.
+          test "$(stat -c %a stage/usr/libexec/xdg-desktop-portal-atrium)" = 755
+          test "$(stat -c %a stage/usr/share/dbus-1/services/org.freedesktop.impl.portal.desktop.atrium.service)" = 644
+          test "$(stat -c %a stage/usr/share/xdg-desktop-portal/portals/atrium.portal)" = 644
+          test -f stage/usr/share/doc/xdg-desktop-portal-atrium/LICENSE
+          # No PAM module is built or installed (the retired prompt variant).
+          test -z "$(find stage -name '*pam*' -print -quit)"
+          # `--no-build` installs the artifact the build produced, and an
+          # absolute --datadir lands at that path instead of under the prefix.
+          rm -rf stage-abs
+          DESTDIR="$PWD/stage-abs" ./scripts/install.sh \
+            --prefix /usr --datadir /usr/share --no-build
+          test -f stage-abs/usr/share/dbus-1/services/org.freedesktop.impl.portal.desktop.atrium.service
+          test ! -e stage-abs/usr/usr
       - uses: taiki-e/install-action@v2
         with:
           tool: cargo-llvm-cov@0.8.7

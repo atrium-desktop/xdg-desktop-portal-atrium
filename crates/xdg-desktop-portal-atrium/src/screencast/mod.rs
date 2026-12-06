@@ -232,7 +232,8 @@ impl ScreenCastIface {
             .map_err(zbus::fdo::Error::from)?;
         let request_path = handle.as_str().to_string();
         let session_path = session_handle.as_str().to_string();
-        atrium_portal_request::register(&self.conn, &self.tracker, &request_path).await?;
+        atrium_portal_request::register(&self.conn, &self.callers, &self.tracker, &request_path)
+            .await?;
 
         if sync::lock(&self.tracker, "screencast tracker").was_closed(&request_path) {
             atrium_portal_request::finish(&self.conn, &self.tracker, &request_path).await;
@@ -308,7 +309,7 @@ impl ScreenCastIface {
         let path = handle.as_str().to_string();
         log::debug!("portal: SelectSources for '{app_id}' on {session_path} at {path}");
 
-        atrium_portal_request::register(&self.conn, &self.tracker, &path).await?;
+        atrium_portal_request::register(&self.conn, &self.callers, &self.tracker, &path).await?;
         let (reply, response) = async_channel::bounded(1);
         let queued = self.enqueue(CastJob::SelectSources {
             request_path: path.clone(),
@@ -364,7 +365,7 @@ impl ScreenCastIface {
         let path = handle.as_str().to_string();
         log::debug!("portal: Start for '{app_id}' on {session_path} at {path}");
 
-        atrium_portal_request::register(&self.conn, &self.tracker, &path).await?;
+        atrium_portal_request::register(&self.conn, &self.callers, &self.tracker, &path).await?;
         let (reply, response) = async_channel::bounded(1);
         let queued = self.enqueue(CastJob::Start {
             request_path: path.clone(),

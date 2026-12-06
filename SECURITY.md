@@ -8,7 +8,7 @@ older releases are not patched.
 ## Reporting a Vulnerability
 
 Report vulnerabilities privately through the GitHub security advisories of
-[aegis-shell/xdg-desktop-portal-atrium](https://github.com/aegis-shell/xdg-desktop-portal-atrium/security/advisories)
+[atrium-desktop/xdg-desktop-portal-atrium](https://github.com/atrium-desktop/xdg-desktop-portal-atrium/security/advisories)
 ("Report a vulnerability"). Do not open a public issue for an unpatched
 vulnerability. When a private advisory is unavailable, open a public issue
 describing only the affected component, without exploit details.
@@ -55,7 +55,10 @@ caller-chosen. Consequences worth stating plainly:
   `admission` integration tests assert the refusal for an ordinary peer and the
   acceptance for the name's owner.
 - A request object (`Session`, `Request`) is governed by the same rule as the
-  interface that created it.
+  interface that created it. In particular `Request.Close` is admission-checked:
+  it cancels the request it names, and request handles are derived from the
+  client's own token, so they are guessable — an unadmitted peer could
+  otherwise dismiss another application's prompt.
 - **Properties are not admission-checked.** zbus refuses to register a property
   accessor that takes a message header, so `Properties.Get` is answered without
   consulting the caller. The standing constraint is therefore that a property

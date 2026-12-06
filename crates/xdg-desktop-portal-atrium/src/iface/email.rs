@@ -65,7 +65,7 @@ impl EmailIface {
         let path = handle.as_str().to_string();
         log::info!("portal: ComposeEmail for '{app_id}' at {path}");
 
-        atrium_portal_request::register(&self.conn, &self.tracker, &path).await?;
+        atrium_portal_request::register(&self.conn, &self.callers, &self.tracker, &path).await?;
         let response = compose(app_id, &path, &options, &self.tracker);
         atrium_portal_request::finish(&self.conn, &self.tracker, &path).await;
         response

@@ -465,7 +465,10 @@ fn document_portal_binary() -> Option<&'static std::path::Path> {
 /// This asks the bus to activate exactly those two services, bounded, so
 /// callers can skip with a truthful reason in seconds instead of timing out.
 /// Any error *reply* is a definite answer (the service is not installed);
-/// only the absence of a reply means the bus cannot activate at all.
+/// only the absence of a reply means the bus cannot activate at all, and the
+/// reason names the usual cause: a `dbus-daemon` built with
+/// `--disable-traditional-activation` refuses to launch a `.service` file whose
+/// unit is managed by systemd, so the request is logged and never answered.
 pub fn frontend_prerequisites(bus: &PrivateBus) -> Result<(), String> {
     const ACTIVATION_BOUND: Duration = Duration::from_secs(5);
 
@@ -498,7 +501,10 @@ pub fn frontend_prerequisites(bus: &PrivateBus) -> Result<(), String> {
             Ok(Err(error)) => return Err(format!("the bus cannot activate {service}: {error}")),
             Err(_) => {
                 return Err(format!(
-                    "the session bus never answered activation of {service}"
+                    "the session bus never answered activation of {service}; this dbus-daemon \
+                     most likely uses systemd-only activation and cannot start the .service file \
+                     (see its own log for \"dbus was compiled with \
+                     --disable-traditional-activation\")"
                 ));
             }
         }

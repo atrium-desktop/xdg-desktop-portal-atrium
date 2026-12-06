@@ -1,3 +1,6 @@
 [toolchain]
-channel = "stable"
-components = ["rustfmt", "clippy"]
+# Pinned rather than "stable": the release artifacts should be reproducible
+# across upstream stable bumps, and the MSRV job in CI verifies this same
+# version. `rust-version` in Cargo.toml must stay equal to this channel.
+channel = "1.89.0"
+components = ["rustfmt", "clippy", "llvm-tools-preview"]

@@ -46,13 +46,21 @@ dependency; see the
 
 ## Build
 
-Install Rust, PipeWire development libraries (`libpipewire-0.3-dev`,
-`libspa-0.2-dev`), and `pkg-config`, then run:
+Install Rust 1.89 or newer (see `rust-toolchain.toml` and the workspace's
+`rust-version`), a C toolchain with `libclang` (`clang`/`libclang-dev`, which
+the PipeWire `-sys` crate needs at build time), the PipeWire development
+libraries (`libpipewire-0.3-dev`, `libspa-0.2-dev`), and `pkg-config`, then
+run:
 
 ```bash
 cargo build --locked --release --workspace
-cargo test --locked --workspace
+cargo nextest run --locked --workspace
 ```
+
+CI runs the same workspace with `ATRIUM_PORTAL_REQUIRE_E2E=1` and
+`ATRIUM_PORTAL_REQUIRE_PIPEWIRE_E2E=1`, which fail instead of skipping when
+the end-to-end prerequisites (`dbus-daemon`, the real `xdg-desktop-portal`
+frontend, PipeWire, WirePlumber) are missing.
 
 Build and stage the production installation with:
 

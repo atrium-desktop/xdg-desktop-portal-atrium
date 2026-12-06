@@ -524,7 +524,7 @@ impl InhibitIface {
         let session_path = session_handle.as_str().to_string();
         log::info!("portal: CreateMonitor for '{app_id}' at {session_path}");
 
-        atrium_portal_request::register(&self.conn, &self.tracker, &path).await?;
+        atrium_portal_request::register(&self.conn, &self.callers, &self.tracker, &path).await?;
         let result = self.create_monitor_inner(&session_path).await;
         atrium_portal_request::finish(&self.conn, &self.tracker, &path).await;
         result

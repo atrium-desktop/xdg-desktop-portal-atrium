@@ -2,7 +2,9 @@
 
 ## Install Dependencies
 
-Install Rust 1.89 or newer, `pkg-config`, the PipeWire development packages
+Install Rust 1.89 or newer (the workspace's declared `rust-version`),
+`pkg-config`, a C toolchain with `libclang` (`clang`/`libclang-dev`: the
+PipeWire `-sys` crate binds at build time), the PipeWire development packages
 (`libpipewire-0.3-dev`, `libspa-0.2-dev`), and `xdg-desktop-portal`.
 
 Runtime components, none of which is a build dependency:
@@ -43,6 +45,12 @@ cargo build --locked --release -p xdg-desktop-portal-atrium
 DESTDIR="$PWD/stage" ./scripts/install.sh --prefix /usr --no-build
 ```
 
+`--libexecdir` and `--datadir` accept either a path under the prefix or an
+absolute path; either way the generated D-Bus `Exec` line records the final
+location. The script refuses to install if the template still contains an
+unsubstituted placeholder, and it sets the package's file and directory modes
+independently of your `umask`. `CARGO_TARGET_DIR` is honored by `--no-build`.
+
 The install script places the private daemon under the configured
 `libexecdir`, generates the matching D-Bus service, and installs
 `atrium.portal` plus `tessera-portals.conf` (with `atrium-portals.conf` compatibility)
@@ -56,7 +64,7 @@ and the logind session-lock binding; its PAM module (`pam_sigil`) provides
 login-time auto-unlock and vault password propagation. Configure and
 secure that module per the sigil installation guide.
 
-## Restart the Portal Frontend
+## Restart the Portal Frontend and the Backend
 
 Restart the user portal after installing or upgrading:
 
@@ -64,9 +72,23 @@ Restart the user portal after installing or upgrading:
 systemctl --user restart xdg-desktop-portal.service
 ```
 
-Log out and back in when the session does not use the systemd user service.
-Confirm that `XDG_CURRENT_DESKTOP` contains `tessera` before starting the
-session portal.
+The backend is a separate D-Bus-activated process, and it holds
+`org.freedesktop.impl.portal.desktop.atrium` for its whole lifetime (there is
+no idle exit). Restarting the frontend alone therefore leaves the **old**
+backend binary serving every portal call until logout. Stop it too, then let
+activation start the new one:
+
+```bash
+systemctl --user stop xdg-desktop-portal.service
+systemctl --user stop xdg-desktop-portal-atrium.service 2>/dev/null || true
+pkill -u "$USER" -f '/libexec/xdg-desktop-portal-atrium' 2>/dev/null || true
+systemctl --user start xdg-desktop-portal.service
+```
+
+The `pkill` is the fallback for a deployment activated directly by the bus
+rather than by a unit. Log out and back in when the session does not use the
+systemd user service. Confirm that `XDG_CURRENT_DESKTOP` contains `tessera`
+before starting the session portal.
 
 ## Validate the Installation
 
@@ -113,8 +135,8 @@ backend:
    `tessera-portals.conf` (and `atrium-portals.conf`) with `atrium`-only routes; remove hand-written
    overrides rather than editing the packaged file.
 3. Install the new package as in [Build and Install](#build-and-install).
-4. Restart the frontend as in
-   [Restart the Portal Frontend](#restart-the-portal-frontend).
+4. Restart the frontend and the backend as in
+   [Restart the Portal Frontend and the Backend](#restart-the-portal-frontend-and-the-backend).
 5. Re-validate the interface list as in
    [Validate the Installation](#validate-the-installation). The output must
    list the native interfaces only; interfaces that used to fall back

@@ -9,8 +9,6 @@
 - Follow [Test Process Hygiene](test-process-hygiene.md) whenever a test
   spawns a process, so a killed test cannot leak a daemon or wedge the
   machine.
-- Read [Documentation Governance](documentation/index.md) before changing
-  documentation.
 - Record durable Portal architecture decisions in the
   [ADR index](../adr/index.md).
 - Run the [Release Checklist](release-checklist.md) before packaging a

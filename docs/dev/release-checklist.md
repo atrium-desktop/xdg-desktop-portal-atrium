@@ -2,9 +2,9 @@
 
 ## Version Alignment
 
-1. Bump `workspace.package.version` in `Cargo.toml` and every
-   `[Unreleased]` heading in `CHANGELOG.md` (add the matching
-   `[0.0.N]: …/tag/v0.0.N` link-ref definition and move the
+1. Bump `workspace.package.version` in `Cargo.toml`, the exact
+   `workspace.dependencies` pins, and the `CHANGELOG.md` release heading
+   (add the matching `[0.0.N]: …/tag/v0.0.N` link-ref definition and move the
    `[Unreleased]` compare base to the new tag).
 2. Run `scripts/version-consistency.sh` — it fails until every versioned
    surface below agrees:
@@ -13,9 +13,7 @@
    - `README.md` and `docs/reference/compatibility.md` protocol numbers ↔
      `atrium-portal-ipc`'s `PROTOCOL_VERSION`/`MIN_PROTOCOL_VERSION`,
    - `docs/dev/portal-ui-testing.md` payload versions ↔
-     `atrium-arca-contract`'s `ARCA_CONTRACT_VERSION`,
-   - `docs/dev/documentation/` is never modified by a code change
-     (governance firewall, see `AGENTS.md`).
+     `atrium-arca-contract`'s `ARCA_CONTRACT_VERSION`.
 
 ## Canonical Dependency State
 
@@ -37,9 +35,10 @@ cargo +1.89.0 clippy --locked --workspace --all-targets -- -D warnings
 cargo clippy --locked --workspace --all-targets -- -D warnings
 ATRIUM_PORTAL_REQUIRE_E2E=1 \
 ATRIUM_PORTAL_REQUIRE_PIPEWIRE_E2E=1 \
-  cargo nextest run --locked --workspace
+  cargo nextest run --profile ci --locked --workspace
 cargo test --doc --locked --workspace
-cargo deny check
+cargo deny --all-features check
+./scripts/version-consistency.sh
 cargo doc --locked --workspace --no-deps
 cargo build --locked --release --workspace
 ```
@@ -57,8 +56,17 @@ cargo build --locked --release -p xdg-desktop-portal-atrium
 DESTDIR="$PWD/stage" ./scripts/install.sh --prefix /usr --no-build
 ```
 
-Confirm executable modes, the configured D-Bus `Exec` path, and the portal
-metadata interface list before publishing artifacts.
+Confirm before publishing artifacts:
+
+- the private daemon is `0755` and every installed data file is `0644`;
+- the D-Bus service `Exec=` names the installed binary at its final path;
+- `atrium.portal` lists exactly the served interfaces;
+- no `@…@` template placeholder survives in the staged tree;
+- a staged copy with an absolute `--datadir` lands at that path rather than
+  under the prefix.
+
+`.github/workflows/ci.yml`'s package-staging step asserts all of the above;
+run it locally with the same commands rather than re-deriving them.
 
 ## Process Hygiene
 

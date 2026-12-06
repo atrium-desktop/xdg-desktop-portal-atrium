@@ -165,6 +165,7 @@ impl OpenUriIface {
 
         atrium_portal_request::dispatch(
             &self.conn,
+            &self.callers,
             &self.tracker,
             &path,
             "open",

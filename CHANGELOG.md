@@ -15,6 +15,95 @@ All notable changes to this project are documented in this file.
 
 ## [Unreleased]
 
+### Security
+
+- **`Request.Close` now applies caller admission.** The shared `Request`
+  object — used by Screenshot, ScreenCast, FileChooser, Access, Account,
+  AppChooser, OpenURI, Background, Wallpaper, Print, and Secret — was the one
+  served method without the frontend check that every other interface and the
+  `Inhibit`/`Session` close objects already applied. `Close` cancels the
+  request it names, and request handles are derived from the client's own
+  token (`/…/request/<sender>/<token>`), so they are guessable: any same-user
+  process could dismiss another application's consent dialog, abandon its
+  FileChooser, or short-circuit a pending `RetrieveSecret`. The refusal is
+  now an `AccessDenied` from admission, as it is everywhere else.
+- **A `Background` autostart argument can no longer inject a desktop-entry
+  key.** `commandline` arguments were rejected only for NUL, so an argument
+  containing a newline was copied verbatim into the generated
+  `Exec=` line and the rest of it started a fresh key — `Exec=`, `Hidden=`,
+  anything — in `$XDG_CONFIG_HOME/autostart/<app_id>.desktop`, a file every
+  autostart implementation executes at login. That turned a sandboxed
+  application's background request into unsandboxed code execution at the
+  next login. Control characters are now refused, as `app_id` and the
+  notification ids already were.
+
+### Fixed
+
+- **A failed `NameOwnerChanged` subscription no longer leaves a zombie
+  backend holding the bus name.** If the match rule could not be installed,
+  the watcher thread returned while the process kept serving under
+  `org.freedesktop.impl.portal.desktop.atrium`. D-Bus activation cannot
+  replace a process that still owns its name, so from the first frontend
+  restart onwards every call on every interface was refused (admission matches
+  the frontend's unique name), and mode-2 restore tokens, orphaned ScreenCast
+  sessions and logind inhibitions were never reclaimed again. The process now
+  exits so activation starts a fresh backend, and the re-subscribe loop backs
+  off instead of spinning.
+- **A transient bus error no longer blanks admission.** Seeding the caller
+  guard treated every failure as "the frontend is absent", so one unanswered
+  `GetNameOwner` refused every caller until the next ownership change — which,
+  if the frontend never restarted, never came. Only `NameHasNoOwner` clears
+  the guard now; an unknown answer keeps the last observed owner, and a unique
+  bus name is never reused, so a stale entry cannot admit anyone else.
+- **`Print` no longer waits on `lp` without a bound.** `lp` is a CUPS client,
+  so an unreachable or wedged scheduler blocks on *its* connect timeouts, not
+  ours. Each such call parked a print worker and kept its spool file alive, so
+  32 broken configurations exhausted `MAX_ACTIVE_PRINT_REQUESTS` for the
+  lifetime of the daemon. The submission is now bounded, killed and reaped,
+  and reported as a failure rather than claiming the job was queued.
+- **Notification delivery is bounded before the thread is spawned.** Each
+  `AddNotification` spawns a thread that holds a compositor connection for the
+  IPC timeout, and the id caps that were checked inside that thread let a
+  burst spawn an unbounded number of them. Deliveries in flight are capped at
+  eight now, checked before the spawn.
+
+### Changed
+
+- **`scripts/install.sh` honors an absolute `--datadir`.** The D-Bus service
+  file was written to `$prefix/$datadir` while every other file used the
+  resolved directory, so `--datadir /usr/share` staged it under
+  `stage/usr/usr/share` and the backend was silently not activatable. The
+  script also refuses to install a service file with an unsubstituted `@…@`
+  placeholder, sets the package's file and directory modes independently of
+  the caller's `umask`, installs `LICENSE`, accepts `--opt=value`, and honors
+  `CARGO_TARGET_DIR` (failing loudly when `--no-build` has no artifact to
+  install).
+- **The toolchain is pinned to `1.89.0`** in `rust-toolchain.toml` instead of
+  floating on `stable`, matching the workspace `rust-version` and the MSRV CI
+  job, so release artifacts are reproducible across upstream stable bumps.
+- **`cargo deny` now fails on yanked crates and on wildcard requirements**
+  (`advisories.yanked = "deny"`, `bans.wildcards` back at its default), and
+  `pin-project-lite` was updated off the yanked `0.2.17`.
+
+### Development
+
+- The install script's package staging is asserted in CI the way it is
+  released: the portal metadata, the file modes, the LICENSE, an absolute
+  `--datadir`, and the absence of template placeholders. The previous
+  `test -z "$(find stage -path '*pam*' …)"` check could never fail and is
+  gone.
+- `scripts/setup-dev.sh` sets an absolute `core.hooksPath`, and the
+  pre-commit hook now catches a companion Git source, a `../` path
+  dependency, and a Tessera crate from the registry, rather than only the two
+  literal spellings it used to know.
+- The public-frontend prerequisite probe names the real cause when a
+  `dbus-daemon` is built for systemd-only activation, instead of reporting an
+  anonymous timeout.
+- The release checklist and `CONTRIBUTING.md` run `cargo nextest`, match CI's
+  `--profile ci` / `--all-features` flags, and no longer point at the
+  removed optics toolchain, the retired `docs/dev/documentation/` tree, or
+  `cargo test` for workspace tests.
+
 ## [0.0.39] - 2026-11-27
 
 ### Changed

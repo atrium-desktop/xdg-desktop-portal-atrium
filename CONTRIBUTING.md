@@ -1,21 +1,19 @@
 # Contributing
 
 Contributor documentation lives under `docs/dev/`; the
-[documentation index](docs/index.md) links it. Read
-[Documentation Governance](docs/dev/documentation/index.md) before changing
-documentation, and report security issues through
+[documentation index](docs/index.md) links it. Report security issues through
 [SECURITY.md](SECURITY.md) instead of a public issue.
 
 ## Build and Test
 
-Install Rust 1.88 or newer (the minimum supported version), `pkg-config`,
-the optics C libraries (flux, lens, and iris from the tagged
-`ming2k/optics` release), and the PipeWire and SPA development files, then
-run from the repository root:
+Install Rust 1.89 or newer (the workspace's declared `rust-version`), a C
+toolchain with `libclang` (`clang`/`libclang-dev`: the PipeWire `-sys` crate
+binds at build time), `pkg-config`, and the PipeWire and SPA development
+files, then run from the repository root:
 
 ```bash
 cargo build --locked --workspace
-cargo test --locked --workspace
+cargo nextest run --locked --workspace
 ```
 
 `Cargo.lock` is committed and authoritative; always build with `--locked`.
@@ -24,9 +22,8 @@ do not add Tessera internal crates, Tessera Git dependencies, or sibling-path
 patches. Coordinate compositor wire changes through the `atrium-portal-ipc`
 projection as described in
 [Cross-Repository Protocol Development](docs/dev/cross-repository-development.md).
-For joint development against a sibling optics checkout, enable the local
-override documented in the same page (copy `.cargo/optics-local.toml` to
-`.cargo/config.toml`) and keep the path-resolved lockfile out of commits.
+The portal is headless ([ADR-0021](docs/adr/0021-headless-portal-and-optics-retirement.md)),
+so there is no optics build or local optics override to configure.
 
 ## Git Hooks
 
@@ -45,9 +42,7 @@ builds must not depend on Tessera sources; use the Portal-owned
 ## Commits and Pull Requests
 
 - Keep changes minimal and scoped; update the documentation surface that
-  corresponds to the code change in the same commit (the
-  [update checklist](docs/dev/documentation/update-checklist.md) maps code
-  changes to required documentation actions).
+  corresponds to the code change in the same commit.
 - Record user-visible changes in the `Unreleased` section of
   `CHANGELOG.md`.
 - Record durable architectural decisions as ADRs under `docs/adr/`; do not
@@ -57,20 +52,22 @@ builds must not depend on Tessera sources; use the Portal-owned
 
 ## Continuous Integration
 
-Every pull request runs, on Ubuntu 24.04 against the tagged optics release:
+Every pull request runs, on Ubuntu 24.04:
 
 ```bash
 cargo fmt --all -- --check
 cargo clippy --locked --workspace --all-targets -- -D warnings
 ATRIUM_PORTAL_REQUIRE_E2E=1 \
 ATRIUM_PORTAL_REQUIRE_PIPEWIRE_E2E=1 \
-  cargo test --locked --workspace
-cargo deny check
+  cargo nextest run --profile ci --locked --workspace
+cargo test --doc --locked --workspace
+cargo deny --all-features check
+./scripts/version-consistency.sh
 cargo doc --locked --workspace --no-deps
 cargo build --locked --release --workspace
 ```
 
-The clippy gate additionally runs on the 1.88 MSRV toolchain, and CI stages
+The clippy gate additionally runs on the 1.89 MSRV toolchain, and CI stages
 the installation script's package. The required
 end-to-end mode fails instead of skipping when `dbus-daemon`, the real
 `xdg-desktop-portal` frontend, PipeWire, WirePlumber, or the GStreamer

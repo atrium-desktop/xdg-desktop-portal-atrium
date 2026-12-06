@@ -176,6 +176,7 @@ impl FileChooserIface {
 
         atrium_portal_request::dispatch(
             &self.conn,
+            &self.callers,
             &self.tracker,
             &path,
             "file chooser",

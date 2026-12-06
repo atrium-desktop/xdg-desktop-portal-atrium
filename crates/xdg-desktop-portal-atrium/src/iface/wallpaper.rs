@@ -91,6 +91,7 @@ impl WallpaperIface {
 
         atrium_portal_request::dispatch(
             &self.conn,
+            &self.callers,
             &self.tracker,
             &path,
             "set_wallpaper_uri",

@@ -73,26 +73,52 @@ pub const BUS_NAME: &str = "org.freedesktop.impl.portal.desktop.atrium";
 /// `NameOwnerChanged` can be observed. A failure leaves the guard unseeded,
 /// which admits nobody: the daemon would rather refuse every call than admit an
 /// unverified one.
+///
+/// The three outcomes are deliberately distinct, because conflating them turns a
+/// transient bus error into a total outage:
+///
+/// - the frontend owns the name → cache that unique name;
+/// - the bus answers `NameHasNoOwner` → the frontend is genuinely absent, so
+///   admission is cleared and every call is refused (fail closed);
+/// - anything else (a bus that is gone, a timeout, a malformed reply) →
+///   the answer is unknown, so the cached owner is left exactly as it was. A
+///   unique bus name is never reused after its owner departs, so a stale entry
+///   cannot admit a peer that is not that frontend, while clearing it on a
+///   hiccup would lock out a frontend that is right there.
 async fn seed_caller_guard(conn: &zbus::Connection, callers: &CallerGuard) {
-    let owner = match zbus::fdo::DBusProxy::new(conn).await {
-        Ok(bus) => match atrium_portal_request::FRONTEND_BUS_NAME.try_into().ok() {
-            Some(name) => atrium_portal_request::block_on(bus.get_name_owner(name))
-                .ok()
-                .map(|owner| owner.to_string()),
-            None => None,
-        },
+    let bus = match zbus::fdo::DBusProxy::new(conn).await {
+        Ok(bus) => bus,
         Err(error) => {
-            log::warn!("portal: system bus unavailable while seeding admission: {error}");
-            None
+            log::warn!("portal: session bus unavailable while seeding admission: {error}");
+            return;
         }
     };
-    if owner.is_none() {
-        log::warn!(
-            "portal: {} is not on the bus yet; admitting no caller until it appears",
+    let Ok(name) = atrium_portal_request::FRONTEND_BUS_NAME.try_into() else {
+        log::error!(
+            "portal: {} is not a valid bus name; admission cannot be seeded",
             atrium_portal_request::FRONTEND_BUS_NAME
         );
+        return;
+    };
+    match bus.get_name_owner(name).await {
+        Ok(owner) => callers.observe_owner(Some(owner.as_str())),
+        Err(zbus::fdo::Error::NameHasNoOwner(_)) => {
+            log::warn!(
+                "portal: {} is not on the bus yet; admitting no caller until it appears",
+                atrium_portal_request::FRONTEND_BUS_NAME
+            );
+            callers.observe_owner(None);
+        }
+        Err(error) => {
+            // Unknown, not absent: keep the owner we last observed rather than
+            // blanking admission over a transient query failure.
+            log::warn!(
+                "portal: could not query the owner of {} ({error}); keeping the last known \
+                 admission state",
+                atrium_portal_request::FRONTEND_BUS_NAME
+            );
+        }
     }
-    callers.observe_owner(owner.as_deref());
 }
 /// The object path every portal backend serves its interfaces at.
 pub const DESKTOP_PATH: &str = "/org/freedesktop/portal/desktop";
@@ -144,6 +170,15 @@ fn spawn_worker(
 /// A lag on the match stream must not stop the GC: losing it would silently
 /// disable both reclamations for the rest of the session, so the stream is
 /// re-subscribed instead of abandoned.
+///
+/// Failing to *start* the watch at all is different: the process still owns the
+/// backend's well-known name, so it cannot be replaced by D-Bus activation, and
+/// the thread's exit would leave admission (which matches on the frontend's
+/// unique name) frozen on the owner observed at startup. The first frontend
+/// restart would then refuse every call for the life of the process while
+/// inhibitions, restore tokens, and ScreenCast sessions were never reclaimed
+/// again. There is no useful degraded mode, so the process exits and lets
+/// activation start a fresh one.
 fn spawn_restore_watcher(
     conn: zbus::Connection,
     store: Arc<Mutex<RestoreStore>>,
@@ -160,6 +195,12 @@ fn spawn_restore_watcher(
         .build()?;
     spawn_worker("atrium-portal-restore-gc", move || {
         use futures_util::StreamExt as _;
+        // A bus that errors on the stream immediately would otherwise spin this
+        // thread at full speed creating streams. The bound stays short: the
+        // watch must recover quickly, because it is the only place admission
+        // and reclamation are kept current.
+        let mut backoff = std::time::Duration::from_millis(50);
+        const MAX_BACKOFF: std::time::Duration = std::time::Duration::from_secs(5);
         loop {
             let stream = atrium_portal_request::block_on(async {
                 zbus::MessageStream::for_match_rule(
@@ -172,20 +213,36 @@ fn spawn_restore_watcher(
             let mut stream = match stream {
                 Ok(stream) => stream,
                 Err(error) => {
-                    // The connection itself is unusable; the process exits for
-                    // reactivation through the keep-alive path.
-                    log::error!("portal: NameOwnerChanged watch could not start: {error}");
-                    return;
+                    log::error!(
+                        "portal: NameOwnerChanged watch could not start: {error}; exiting so \
+                         D-Bus activation starts a fresh backend"
+                    );
+                    // Not `return`: leaving only this thread behind would keep
+                    // the well-known name owned by a process whose admission
+                    // and reclamation are both dead.
+                    std::process::exit(1);
                 }
             };
+            // Re-seed caller admission *after* the match rule is active so any
+            // `org.freedesktop.portal.Desktop` restart during startup or while
+            // the stream lagged cannot leave `CallerGuard` stuck on a stale
+            // unique bus name.
+            atrium_portal_request::block_on(seed_caller_guard(&conn, callers.as_ref()));
             loop {
                 let next = atrium_portal_request::block_on(stream.next());
                 let Some(Ok(message)) = next else {
                     // A lagged or closed stream: drop it and re-subscribe, so
                     // one burst of bus traffic cannot disable the GC forever.
-                    log::warn!("portal: NameOwnerChanged watch restarted after an error");
+                    log::warn!(
+                        "portal: NameOwnerChanged watch restarted after an error; retrying in \
+                         {backoff:?}"
+                    );
+                    std::thread::sleep(backoff);
+                    backoff = (backoff * 2).min(MAX_BACKOFF);
                     break;
                 };
+                // A signal arrived, so the stream is healthy again.
+                backoff = std::time::Duration::from_millis(50);
                 let Some(signal) = zbus::fdo::NameOwnerChanged::from_message(message) else {
                     continue;
                 };

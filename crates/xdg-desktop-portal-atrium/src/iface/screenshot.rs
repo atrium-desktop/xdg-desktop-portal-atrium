@@ -174,6 +174,7 @@ impl ScreenshotIface {
 
         atrium_portal_request::dispatch(
             &self.conn,
+            &self.callers,
             &self.tracker,
             &path,
             "screenshot",
@@ -211,6 +212,7 @@ impl ScreenshotIface {
 
         atrium_portal_request::dispatch(
             &self.conn,
+            &self.callers,
             &self.tracker,
             &path,
             "pick color",
