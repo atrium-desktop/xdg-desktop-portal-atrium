@@ -15,6 +15,18 @@ All notable changes to this project are documented in this file.
 
 ## [Unreleased]
 
+### Fixed
+
+- **Settings IPC links now claim the built-in `atrium-portal` scope.**
+  Both the initial `prime_store` query and the settings watcher's event and
+  refresh connections now authenticate with `LOCAL_PORTAL_SCOPE`, matching
+  Tessera's fail-closed IPC observation contract (Tessera ADR-0304). The
+  in-tree IPC test server enforces the same scope requirement on
+  `GetSettings` and `Subscribe`.
+- **Updated locked `serde` and `serde_json` crates** off yanked `serde 1.0.229`
+  and vulnerable `serde_json 1.0.151` (RUSTSEC-2026-0650, RUSTSEC-2026-0659)
+  so `cargo deny check` passes cleanly.
+
 ## [0.0.40] - 2026-11-28
 
 ### Security

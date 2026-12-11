@@ -329,9 +329,10 @@ pub(crate) fn spawn_watcher(
 /// Bound the initial IPC query before the D-Bus name is acquired, preventing
 /// the first portal read from racing the subscription thread's first sample.
 pub(crate) fn prime_store(socket: &Path, store: &SettingsStore) {
-    let result = atrium_portal_ipc::Client::connect_with_timeout(
+    let result = atrium_portal_ipc::Client::connect_scoped_with_timeout(
         socket,
         atrium_portal_ipc::ConnectionCapabilities::QUERY,
+        atrium_portal_ipc::LOCAL_PORTAL_SCOPE,
         IPC_TIMEOUT,
     )
     .and_then(|mut client| {
@@ -383,18 +384,20 @@ fn watch_connection(
     socket: &Path,
     store: &SettingsStore,
 ) -> std::io::Result<()> {
-    let mut events = atrium_portal_ipc::Client::connect_with_timeout(
+    let mut events = atrium_portal_ipc::Client::connect_scoped_with_timeout(
         socket,
         atrium_portal_ipc::ConnectionCapabilities::QUERY,
+        atrium_portal_ipc::LOCAL_PORTAL_SCOPE,
         IPC_TIMEOUT,
     )?;
     crate::ipc::remember_protocol_version(events.protocol_version());
     events.subscribe()?;
     events.set_io_timeout(None)?;
 
-    let mut query = atrium_portal_ipc::Client::connect_with_timeout(
+    let mut query = atrium_portal_ipc::Client::connect_scoped_with_timeout(
         socket,
         atrium_portal_ipc::ConnectionCapabilities::QUERY,
+        atrium_portal_ipc::LOCAL_PORTAL_SCOPE,
         IPC_TIMEOUT,
     )?;
     update_and_emit(conn, store, query.settings()?.preferences);
@@ -533,5 +536,53 @@ mod tests {
                 .iter()
                 .any(|(_, key, _)| *key == "enable-animations")
         );
+    }
+
+    #[test]
+    fn prime_store_claims_portal_scope_and_anonymous_queries_are_refused() {
+        use atrium_portal_ipc::{
+            Client, ConnectionCapabilities, SettingsSnapshot,
+            testing::{Handler, Server},
+        };
+        use std::sync::Arc;
+
+        struct CustomPrefsHandler;
+        impl Handler for CustomPrefsHandler {
+            fn settings(&self) -> SettingsSnapshot {
+                SettingsSnapshot {
+                    preferences: DesktopPreferences {
+                        color_scheme: ColorScheme::Light,
+                        reduced_motion: true,
+                        ..Default::default()
+                    },
+                }
+            }
+        }
+
+        let dir = std::env::temp_dir().join(format!(
+            "atrium-portal-settings-scope-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let socket = dir.join("ipc.sock");
+        let _server = Server::start(&socket, Arc::new(CustomPrefsHandler)).unwrap();
+
+        let mut anon = Client::connect_with_timeout(
+            &socket,
+            ConnectionCapabilities::QUERY,
+            std::time::Duration::from_secs(2),
+        )
+        .unwrap();
+        assert!(anon.settings().is_err(), "anonymous GetSettings must fail");
+        assert!(anon.subscribe().is_err(), "anonymous Subscribe must fail");
+
+        let store = SettingsStore::default();
+        prime_store(&socket, &store);
+        let snap = store.snapshot();
+        assert_eq!(snap.color_scheme, ColorScheme::Light);
+        assert!(snap.reduced_motion);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

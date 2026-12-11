@@ -538,13 +538,25 @@ fn serve_connection(
             }
             _ if !handshaken => send_error(&writer, "Hello must be the first request".into()),
             Request::Hello { .. } => send_error(&writer, "duplicate Hello".into()),
-            Request::GetSettings => send(
-                &writer,
-                &Response::Settings {
-                    snapshot: handler.settings(),
-                },
-            ),
-            Request::Subscribe => send(&writer, &Response::Subscribed),
+            Request::GetSettings => {
+                if granted.query && scope.as_deref() == Some(LOCAL_PORTAL_SCOPE) {
+                    send(
+                        &writer,
+                        &Response::Settings {
+                            snapshot: handler.settings(),
+                        },
+                    )
+                } else {
+                    send_error(&writer, "GetSettings requires the query capability".into())
+                }
+            }
+            Request::Subscribe => {
+                if granted.query && scope.as_deref() == Some(LOCAL_PORTAL_SCOPE) {
+                    send(&writer, &Response::Subscribed)
+                } else {
+                    send_error(&writer, "Subscribe requires the query capability".into())
+                }
+            }
             Request::RenewLease { ttl_ms } => {
                 // A lease cannot be created out of nothing: only a
                 // connection that already holds one renews it.
