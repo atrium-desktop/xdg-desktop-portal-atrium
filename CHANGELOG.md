@@ -15,6 +15,8 @@ All notable changes to this project are documented in this file.
 
 ## [Unreleased]
 
+## [0.0.41] - 2026-12-11
+
 ### Fixed
 
 - **Settings IPC links now claim the built-in `atrium-portal` scope.**
@@ -1278,7 +1280,8 @@ All notable changes to this project are documented in this file.
 - Declared compatibility with Aegis `v0.0.9` through exact tagged Cargo
   dependencies.
 
-[Unreleased]: https://github.com/atrium-desktop/xdg-desktop-portal-atrium/compare/v0.0.40...HEAD
+[Unreleased]: https://github.com/atrium-desktop/xdg-desktop-portal-atrium/compare/v0.0.41...HEAD
+[0.0.41]: https://github.com/atrium-desktop/xdg-desktop-portal-atrium/compare/v0.0.40...v0.0.41
 [0.0.40]: https://github.com/atrium-desktop/xdg-desktop-portal-atrium/compare/v0.0.39...v0.0.40
 [0.0.39]: https://github.com/atrium-desktop/xdg-desktop-portal-atrium/compare/v0.0.38...v0.0.39
 [0.0.38]: https://github.com/atrium-desktop/xdg-desktop-portal-atrium/compare/v0.0.37...v0.0.38
