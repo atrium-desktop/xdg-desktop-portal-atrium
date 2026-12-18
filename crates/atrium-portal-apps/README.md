@@ -2,8 +2,8 @@
 
 Freedesktop Desktop Entry and MIME Apps resolution for the atrium portal.
 
-The crate answers the three questions the AppChooser, OpenURI, and
-DynamicLauncher interfaces ask about local applications:
+The crate answers the three questions the AppChooser and OpenURI interfaces
+ask about local applications:
 
 - which applications declare a content type,
 - which one is the user's default for it, and

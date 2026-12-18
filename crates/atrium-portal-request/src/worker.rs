@@ -33,10 +33,91 @@
 //! rx.recv()` with `Supervisor::serve`.
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
 
 /// Jobs one worker may hold before new requests are refused.
 pub const MAX_QUEUED_REQUESTS: usize = 64;
+
+/// Failure returned by [`ActivePool::try_spawn`].
+#[derive(Debug)]
+pub enum SpawnError {
+    /// Every concurrency slot in the pool is currently occupied.
+    Busy,
+    /// The operating system refused to spawn a worker thread.
+    Io(std::io::Error),
+}
+
+/// Bounded concurrency limiter for interface workers that spawn one thread per job.
+#[derive(Debug, Clone)]
+pub struct ActivePool {
+    active: Arc<AtomicUsize>,
+    max: usize,
+}
+
+/// RAII permit that releases an [`ActivePool`] slot on drop (including on panic).
+#[derive(Debug)]
+pub struct ActiveGuard {
+    active: Arc<AtomicUsize>,
+}
+
+impl Drop for ActiveGuard {
+    fn drop(&mut self) {
+        self.active.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+impl ActivePool {
+    /// Create a pool allowing at most `max` concurrent tasks.
+    #[must_use]
+    pub fn new(max: usize) -> Self {
+        Self {
+            active: Arc::new(AtomicUsize::new(0)),
+            max,
+        }
+    }
+
+    /// Maximum number of concurrent tasks allowed by this pool.
+    #[must_use]
+    pub fn max(&self) -> usize {
+        self.max
+    }
+
+    /// Try to acquire a concurrency slot. Returns `None` when at capacity.
+    #[must_use]
+    pub fn try_acquire(&self) -> Option<ActiveGuard> {
+        let prev = self.active.fetch_add(1, Ordering::AcqRel);
+        if prev >= self.max {
+            self.active.fetch_sub(1, Ordering::AcqRel);
+            return None;
+        }
+        Some(ActiveGuard {
+            active: Arc::clone(&self.active),
+        })
+    }
+
+    /// Try to spawn a named thread within the pool's concurrency bound.
+    ///
+    /// Releases the slot automatically if spawning fails or when `task` ends
+    /// (including via panic).
+    pub fn try_spawn<F>(&self, thread_name: &str, task: F) -> Result<(), SpawnError>
+    where
+        F: FnOnce() + Send + 'static,
+    {
+        let Some(guard) = self.try_acquire() else {
+            return Err(SpawnError::Busy);
+        };
+        std::thread::Builder::new()
+            .name(thread_name.to_owned())
+            .spawn(move || {
+                let _guard = guard;
+                task();
+            })
+            .map(|_| ())
+            .map_err(SpawnError::Io)
+    }
+}
 
 /// A bounded queue whose worker is restarted if it panics.
 ///
@@ -47,7 +128,7 @@ pub const MAX_QUEUED_REQUESTS: usize = 64;
 pub struct Supervisor<J: Send + 'static> {
     name: &'static str,
     jobs: SyncSender<J>,
-    queue: Option<Receiver<J>>,
+    queue: Receiver<J>,
 }
 
 impl<J: Send + 'static> Supervisor<J> {
@@ -55,11 +136,7 @@ impl<J: Send + 'static> Supervisor<J> {
     #[must_use]
     pub fn new(name: &'static str) -> Self {
         let (jobs, queue) = sync_channel(MAX_QUEUED_REQUESTS);
-        Self {
-            name,
-            jobs,
-            queue: Some(queue),
-        }
+        Self { name, jobs, queue }
     }
 
     /// The sending half to hand to `dispatch` and to the interface struct.
@@ -79,11 +156,6 @@ impl<J: Send + 'static> Supervisor<J> {
     /// thread.
     ///
     /// When `worker` returns — every sender is gone — supervision stops.
-    ///
-    /// # Panics
-    ///
-    /// Panics only if called twice on the same supervisor, which is a
-    /// programming error rather than a runtime condition.
     pub fn serve<F>(self, mut worker: F)
     where
         F: FnMut(&Receiver<J>),
@@ -93,7 +165,6 @@ impl<J: Send + 'static> Supervisor<J> {
         // disconnect that ends the loop at shutdown.
         let Self { name, jobs, queue } = self;
         drop(jobs);
-        let queue = queue.expect("Supervisor::serve may only be called once");
         loop {
             // `AssertUnwindSafe` is sound because the closure only borrows the
             // receiver and the supervisor's own state is not observed after an

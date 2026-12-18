@@ -22,10 +22,10 @@ src/
 ├── main.rs         the process entry point
 ├── companion/      out-of-process calls (arca)
 ├── fsx/            atomic writes under an owner-verified directory
+├── iface/          one file per served portal interface
 ├── uri.rs          file:// rendering and parsing
-├── ipc.rs          the compositor client both halves share
-├── screencast/     the interface plus its session registry and restore tokens
-└── (one file per served portal interface)
+├── ipc.rs          the compositor client shared across interfaces
+└── screencast/     the interface plus its session registry, restore tokens, and permissions
 ```
 
 A module used by exactly one interface belongs in that interface's slice: the
@@ -37,7 +37,7 @@ ScreenCast session registry and restore-token store live under
 | Crate | Role |
 |---|---|
 | `atrium-portal-ipc` | The compositor wire projection |
-| `atrium-portal-cast` | The PipeWire producer stream (native/`unsafe` boundary) |
+| `atrium-portal-cast` | The PipeWire producer stream (native `libpipewire` boundary) |
 | `atrium-portal-apps` | Desktop Entry and MIME Apps resolution |
 | `atrium-portal-request` | The portal `Request` lifecycle |
 | `atrium-portal-secret` | The Secret portal over sigil's socket |

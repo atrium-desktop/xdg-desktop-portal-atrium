@@ -268,7 +268,7 @@ fn spool_fd(fd: OwnedFd, dir: &Path) -> Result<PathBuf, String> {
     use std::os::unix::fs::OpenOptionsExt as _;
     let source = std::fs::File::from(std::os::fd::OwnedFd::from(fd));
     let path = dir.join(format!(
-        "tessera-print-{}-{}.ps",
+        "atrium-portal-print-{}-{}.ps",
         std::process::id(),
         fresh_token()
     ));
@@ -365,13 +365,7 @@ fn submit_within(
 /// head-of-line block another application's request.
 pub(crate) fn print_worker(rx: &mpsc::Receiver<PrintJob>, tracker: Arc<Mutex<RequestTracker>>) {
     const MAX_ACTIVE_PRINT_REQUESTS: usize = 32;
-    struct ActiveGuard(Arc<std::sync::atomic::AtomicUsize>);
-    impl Drop for ActiveGuard {
-        fn drop(&mut self) {
-            self.0.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
-        }
-    }
-    let active = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let pool = atrium_portal_request::worker::ActivePool::new(MAX_ACTIVE_PRINT_REQUESTS);
     while let Ok(PrintJob::Print {
         request_path,
         app_id,
@@ -381,25 +375,21 @@ pub(crate) fn print_worker(rx: &mpsc::Receiver<PrintJob>, tracker: Arc<Mutex<Req
         reply,
     }) = rx.recv()
     {
-        if active.fetch_add(1, std::sync::atomic::Ordering::AcqRel) >= MAX_ACTIVE_PRINT_REQUESTS {
-            active.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
-            log::warn!("portal: refusing Print request: concurrency limit reached");
-            let _ = reply.send_blocking((2, HashMap::new()));
-            continue;
-        }
         let task_tracker = Arc::clone(&tracker);
-        let active_guard = ActiveGuard(Arc::clone(&active));
-        let spawn_failure_reply = reply.clone();
-        if let Err(error) = std::thread::Builder::new()
-            .name("atrium-portal-print-task".to_owned())
-            .spawn(move || {
-                let _active = active_guard;
-                let result = run_print(&task_tracker, &request_path, &app_id, &title, fd, token);
-                let _ = reply.send_blocking(result);
-            })
-        {
-            log::error!("portal: could not spawn Print task: {error}");
-            let _ = spawn_failure_reply.send_blocking((2, HashMap::new()));
+        let failure_reply = reply.clone();
+        match pool.try_spawn("atrium-portal-print-task", move || {
+            let result = run_print(&task_tracker, &request_path, &app_id, &title, fd, token);
+            let _ = reply.send_blocking(result);
+        }) {
+            Ok(()) => {}
+            Err(atrium_portal_request::worker::SpawnError::Busy) => {
+                log::warn!("portal: refusing Print request: concurrency limit reached");
+                let _ = failure_reply.send_blocking((2, HashMap::new()));
+            }
+            Err(atrium_portal_request::worker::SpawnError::Io(error)) => {
+                log::error!("portal: could not spawn Print task: {error}");
+                let _ = failure_reply.send_blocking((2, HashMap::new()));
+            }
         }
     }
 }

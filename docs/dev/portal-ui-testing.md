@@ -76,7 +76,7 @@ Start the daemon on a private bus to keep the session clean. The daemon finds
 ```bash
 dbus-daemon --session --nofork --print-address=1 > /tmp/bus.addr &
 export DBUS_SESSION_BUS_ADDRESS=$(cat /tmp/bus.addr)
-ATRIUM_FILE_CHOOSER_PROMPTER=$PWD/target/release/arca \
+ATRIUM_FILE_CHOOSER_PROMPTER=$(command -v arca) \
   RUST_LOG=info ./target/debug/xdg-desktop-portal-atrium &
 ```
 

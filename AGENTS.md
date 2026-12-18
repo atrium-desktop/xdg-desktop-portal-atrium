@@ -1,9 +1,7 @@
 # Repository Instructions
 
-Before writing, modifying, or archiving documentation, read and follow
-`docs/dev/documentation/index.md`. AI assistants may read
-`docs/dev/documentation/` and suggest changes, but must not modify files in
-that directory.
+Documentation lives under `docs/` (see `docs/index.md` and `docs/dev/index.md`).
+Keep documentation updated alongside code changes and do not edit accepted ADRs.
 
 Do not bypass Git hooks. Enable them once per clone with
 `scripts/setup-dev.sh` (idempotent; sets `core.hooksPath` to

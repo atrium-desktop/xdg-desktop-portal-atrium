@@ -1,8 +1,7 @@
 //! The PipeWire producer stream for one `ScreenCast` session.
 //!
-//! This crate is the repository's only native-dependency and `unsafe`
-//! boundary (ADR-0025): it binds the system `libpipewire` through the
-//! `pipewire` crate, and it owns every `unsafe` block the portal ships. Nothing
+//! This crate is the repository's only native-dependency boundary (ADR-0025):
+//! it binds the system `libpipewire` through the `pipewire` crate. Nothing
 //! else in the workspace links it, so interface work and unit tests no longer
 //! need the system binding present.
 //!
@@ -48,6 +47,10 @@ pub enum CastSource {
     Monitor { output: Option<String> },
     /// A single toplevel window.
     Window { window: atrium_portal_ipc::WindowId },
+    /// A single workspace rendered offscreen.
+    Workspace {
+        workspace: atrium_portal_ipc::WorkspaceId,
+    },
     /// A session-scoped virtual extend output, created by this cast when
     /// `connector` is `None` (the compositor names it then).
     Virtual { connector: Option<String> },
@@ -67,27 +70,7 @@ pub fn connect_compositor(
     socket: &std::path::Path,
     timeout: std::time::Duration,
 ) -> std::io::Result<atrium_portal_ipc::Client> {
-    let requested = atrium_portal_ipc::ConnectionCapabilities {
-        query: true,
-        control: true,
-        input: false,
-        session: false,
-        interaction_domain: false,
-    };
-    let client = atrium_portal_ipc::Client::connect_scoped_with_timeout(
-        socket,
-        requested,
-        atrium_portal_ipc::LOCAL_PORTAL_SCOPE,
-        timeout,
-    )?;
-    if !client.caps().control || !client.lease().is_some_and(|lease| lease.renewable) {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::PermissionDenied,
-            "Tessera did not grant the Portal scope a renewable control lease",
-        ));
-    }
-    client.set_io_timeout(Some(timeout))?;
-    Ok(client)
+    atrium_portal_ipc::Client::connect_portal_scoped_with_timeout(socket, timeout)
 }
 
 /// Report a compositor-side stream end back to the owner.
@@ -307,6 +290,12 @@ fn run_cast(
         ),
         CastSource::Window { window } => (
             atrium_portal_ipc::StreamTarget::Window { window: *window },
+            None,
+        ),
+        CastSource::Workspace { workspace } => (
+            atrium_portal_ipc::StreamTarget::Workspace {
+                workspace: *workspace,
+            },
             None,
         ),
         CastSource::Virtual { connector } => {

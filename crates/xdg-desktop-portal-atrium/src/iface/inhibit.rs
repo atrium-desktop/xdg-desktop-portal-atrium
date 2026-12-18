@@ -450,33 +450,9 @@ impl InhibitIface {
 
         let reason = parse_reason(&options).map_err(zbus::fdo::Error::InvalidArgs)?;
         let owner: Option<String> = header.sender().map(|sender| sender.as_str().to_string());
-        if let Err(error) = apply_inhibit(
-            self.inhibitor.as_ref(),
-            &self.registry,
-            &path,
-            app_id,
-            owner,
-            flags,
-            reason,
-        )
-        .await
-        {
-            // Nothing is stored on any failure path, so the object serves
-            // nothing: remove it rather than leave a `Close` that releases
-            // nothing.
-            sync::lock(&self.registry, "inhibit registry").forget(&path);
-            if let Err(remove_error) = self
-                .conn
-                .object_server()
-                .remove::<InhibitRequestIface, _>(path.as_str())
-                .await
-            {
-                log::warn!(
-                    "portal: could not remove refused inhibit request {path}: {remove_error}"
-                );
-            }
-            return Err(zbus::fdo::Error::Failed(error));
-        }
+        // Export `Request` before calling logind so an in-flight `Close` can
+        // cancel the inhibition via `early_closes` and so we never leak a
+        // logind lock fd if object-server export fails or the handle collides.
         let inserted = self
             .conn
             .object_server()
@@ -492,10 +468,35 @@ impl InhibitIface {
             .await
             .map_err(zbus::fdo::Error::from)?;
         if inserted.is_some() {
-            sync::lock(&self.registry, "inhibit registry").remove_request(&path);
             return Err(zbus::fdo::Error::Failed(format!(
                 "request handle {path} is already active"
             )));
+        }
+        if let Err(error) = apply_inhibit(
+            self.inhibitor.as_ref(),
+            &self.registry,
+            &path,
+            app_id,
+            owner,
+            flags,
+            reason,
+        )
+        .await
+        {
+            // Nothing is stored on any failure path, so remove the exported
+            // request object rather than leave a `Close` that releases nothing.
+            sync::lock(&self.registry, "inhibit registry").forget(&path);
+            if let Err(remove_error) = self
+                .conn
+                .object_server()
+                .remove::<InhibitRequestIface, _>(path.as_str())
+                .await
+            {
+                log::warn!(
+                    "portal: could not remove refused inhibit request {path}: {remove_error}"
+                );
+            }
+            return Err(zbus::fdo::Error::Failed(error));
         }
         if flags & (INHIBIT_LOGOUT | INHIBIT_USER_SWITCH) != 0 {
             log::info!(

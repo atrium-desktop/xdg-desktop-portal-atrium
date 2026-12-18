@@ -602,3 +602,62 @@ fn request_close_aborts_in_flight_sigil_wait_promptly() {
     let _ = std::fs::remove_dir_all(&data_dir);
     let _ = std::fs::remove_dir_all(&runtime_dir);
 }
+
+#[test]
+fn locked_and_error_responses_surface_as_portal_error_while_cancelled_surfaces_as_one() {
+    let Some(bus) = private_bus() else {
+        eprintln!(
+            "locked_and_error_responses_surface_as_portal_error_while_cancelled_surfaces_as_one: no dbus-daemon, skipping"
+        );
+        return;
+    };
+    let conn = bus.connect();
+
+    for (label, sigil_resp, expected_code) in [
+        ("locked", FakeSigilResponse::Locked, 2u32),
+        (
+            "error",
+            FakeSigilResponse::Error("interactive unlock prompter exited abnormally".into()),
+            2u32,
+        ),
+        ("cancelled", FakeSigilResponse::Cancelled, 1u32),
+    ] {
+        let data_dir = temp_dir(&format!("sigil-{label}-data"));
+        let runtime_dir = temp_dir(&format!("sigil-{label}-runtime"));
+        let sigil = FakeSigil::bind(&runtime_dir, sigil_resp);
+        assert!(sigil.bind_error().is_none(), "fake sigil must bind");
+        let _daemon = KillOnDrop(spawn_daemon(&bus, &data_dir, &runtime_dir));
+        wait_for_name(&conn, PORTAL);
+        common::claim_frontend(&conn);
+
+        let portal = bus::proxy(
+            &conn,
+            PORTAL,
+            DESKTOP_PATH,
+            "org.freedesktop.impl.portal.Secret",
+        );
+        let (_read_end, write_end) = pipe_pair();
+        let fd: Fd<'_> = Fd::from(write_end);
+        let handle =
+            ObjectPath::try_from(format!("/org/freedesktop/portal/desktop/request/1/{label}"))
+                .expect("request handle path");
+        let (response, _results): (u32, HashMap<String, zbus::zvariant::OwnedVariant>) = bus::call(
+            &portal,
+            "RetrieveSecret",
+            &(
+                handle,
+                format!("dev.tessera.{label}"),
+                fd,
+                HashMap::<String, Variant<'_>>::new(),
+            ),
+        );
+        assert_eq!(
+            response, expected_code,
+            "sigil '{label}' must map to portal response code {expected_code}"
+        );
+
+        drop(_daemon);
+        let _ = std::fs::remove_dir_all(&data_dir);
+        let _ = std::fs::remove_dir_all(&runtime_dir);
+    }
+}

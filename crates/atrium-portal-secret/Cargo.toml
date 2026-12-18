@@ -1,6 +1,6 @@
 [package]
 name = "atrium-portal-secret"
-description = "Encrypted native Secret portal implementation for Tessera"
+description = "Sigil-backed native Secret portal adapter for Tessera"
 readme = "README.md"
 publish = false
 version.workspace = true

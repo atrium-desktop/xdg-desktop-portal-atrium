@@ -30,14 +30,15 @@ so there is no optics build or local optics override to configure.
 Enable the repository hooks once per clone:
 
 ```bash
-git config core.hooksPath .githooks
+./scripts/setup-dev.sh
 ```
 
 The `pre-commit` hook rejects staged changes to `Cargo.toml`, `Cargo.lock`,
-`.cargo/`, or any crate manifest that reference the Tessera source repository
-(an `aegis-shell/tessera` Git source or a `../tessera` path dependency). Portal
-builds must not depend on Tessera sources; use the Portal-owned
-`atrium-portal-ipc` wire projection instead. Do not bypass the hooks.
+`.cargo/`, or any crate manifest that introduce a Git or `../` path dependency
+on `tessera`, `arca`, or `sigil`, or a registry dependency matching
+`tessera[-_]*`. Portal builds must stay independent of companion source
+repositories; use the Portal-owned wire and binary contracts instead. Do not
+bypass the hooks.
 
 ## Commits and Pull Requests
 

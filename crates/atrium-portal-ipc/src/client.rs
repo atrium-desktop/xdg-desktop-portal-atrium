@@ -1,4 +1,4 @@
-//! Synchronous client for the Portal-owned Tessera IPC v29 projection.
+//! Synchronous client for the Portal-owned Tessera IPC v46 projection.
 
 use std::collections::VecDeque;
 use std::io;
@@ -131,6 +131,28 @@ impl Client {
         timeout: Duration,
     ) -> io::Result<Self> {
         Self::connect_inner(path, requested, Some(scope.into()), timeout)
+    }
+
+    /// Connect to the compositor with the portal's `atrium-portal` scope and
+    /// require a renewable control lease.
+    pub fn connect_portal_scoped_with_timeout(path: &Path, timeout: Duration) -> io::Result<Self> {
+        let requested = ConnectionCapabilities {
+            query: true,
+            control: true,
+            input: false,
+            session: false,
+            interaction_domain: false,
+        };
+        let client =
+            Self::connect_scoped_with_timeout(path, requested, crate::LOCAL_PORTAL_SCOPE, timeout)?;
+        if !client.caps().control || !client.lease().is_some_and(|lease| lease.renewable) {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "Tessera did not grant the Portal scope a renewable control lease",
+            ));
+        }
+        client.set_io_timeout(Some(timeout))?;
+        Ok(client)
     }
 
     fn connect_inner(
@@ -312,11 +334,30 @@ impl Client {
         }
     }
 
+    pub fn workspaces(&mut self) -> io::Result<crate::schema::WorkspaceSnapshot> {
+        write_msg(&mut self.stream, &Request::GetWorkspaces)?;
+        match read_msg::<_, Response>(&mut self.stream)? {
+            Response::Workspaces { snapshot } => Ok(snapshot),
+            Response::Error { message } => Err(io::Error::other(message)),
+            other => Err(unexpected("Workspaces", &other)),
+        }
+    }
+
     pub fn pick_confirm(
         &mut self,
         title: String,
         body: String,
         accept_label: Option<String>,
+    ) -> io::Result<ConfirmPickResult> {
+        self.pick_confirm_with_remember(title, body, accept_label, None)
+    }
+
+    pub fn pick_confirm_with_remember(
+        &mut self,
+        title: String,
+        body: String,
+        accept_label: Option<String>,
+        remember_label: Option<String>,
     ) -> io::Result<ConfirmPickResult> {
         write_msg(
             &mut self.stream,
@@ -324,6 +365,7 @@ impl Client {
                 title,
                 body,
                 accept_label,
+                remember_label,
             },
         )?;
         match read_msg::<_, Response>(&mut self.stream)? {

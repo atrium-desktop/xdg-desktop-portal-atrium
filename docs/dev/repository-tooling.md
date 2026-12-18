@@ -20,20 +20,20 @@ reports that nothing changed.
 
 `.githooks/pre-commit` inspects staged changes to `Cargo.toml`,
 `Cargo.lock`, `.cargo/`, and every crate manifest. It rejects any added
-line referencing the Tessera source repository — an `aegis-shell/tessera` Git
-source or a `../tessera` path dependency. Portal builds must not depend on
-Tessera sources; compositor integration goes through the Portal-owned
-`atrium-portal-ipc` wire projection instead (see
+line introducing a Git or `../` path dependency on `tessera`, `arca`, or
+`sigil`, or a registry dependency matching `tessera[-_]*`. Portal builds must
+stay independent of companion source repositories; compositor, file-chooser,
+and secret integration go through Portal-owned runtime wire and binary
+contracts instead (see
 [Cross-Repository Protocol Development](cross-repository-development.md)).
 Do not bypass the hook.
 
 ## Rust Toolchain Pin
 
-The root `rust-toolchain.toml` selects the `stable` channel with the
-`rustfmt` and `clippy` components, so a fresh clone builds with the same
-toolchain shape CI's main job uses. The CI MSRV job overrides the pin
-with `RUSTUP_TOOLCHAIN=1.89.0`, which outranks `rust-toolchain.toml`, so
-the minimum supported toolchain really runs there.
+The root `rust-toolchain.toml` pins `channel = "1.89.0"` (the workspace MSRV)
+with the `rustfmt`, `clippy`, and `llvm-tools-preview` components so local
+builds match the minimum supported toolchain. CI's main `check` job runs on
+`stable`, while its MSRV job explicitly validates `1.89.0`.
 
 ## `scripts/install.sh`
 
@@ -64,7 +64,7 @@ it, so:
 `libc` is not confined the same way. The daemon calls it for `getpwuid_r`,
 `sysconf`, `setrlimit`, `geteuid`, and the arca `SIGTERM`;
 `atrium-portal-ipc` for sealed-memfd and descriptor passing;
-`atrium-portal-request` for thread ids; and `atrium-portal-secret` for
+`atrium-portal-request` for `PR_SET_PDEATHSIG` child-cleanup in tests; and `atrium-portal-secret` for
 `poll(2)`. Every crate inherits `[workspace.lints]`, so
 `undocumented_unsafe_blocks = "deny"` requires a `SAFETY:` justification on
 each of those `unsafe` blocks. Crates with no `unsafe` carry

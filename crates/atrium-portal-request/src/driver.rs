@@ -23,8 +23,8 @@
 //! for a reply also has to poll the connection that would deliver it, and the
 //! work can only run between polls of the outermost future.
 
-use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock};
+use std::thread::ThreadId;
 
 use zbus::Connection;
 
@@ -35,26 +35,13 @@ type Job = Box<dyn FnOnce(&Connection) + Send + 'static>;
 #[derive(Clone)]
 pub struct Driver {
     jobs: async_channel::Sender<Job>,
-    thread: Arc<AtomicU64>,
+    thread: Arc<OnceLock<ThreadId>>,
 }
 
 impl std::fmt::Debug for Driver {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter.debug_struct("Driver").finish_non_exhaustive()
     }
-}
-
-/// Two threads never share a `ThreadId` value, and `u64::MAX` means "no thread
-/// yet": the driver publishes its id before it starts serving jobs.
-const NO_THREAD: u64 = u64::MAX;
-
-fn thread_id() -> u64 {
-    // `ThreadId::as_u64` is unstable, so derive a stable id from the OS thread
-    // handle instead. `gettid` is what the kernel uses and is stable for the
-    // thread's life.
-    // SAFETY: `gettid` takes no arguments and only reads the caller's own id.
-    let raw = unsafe { libc::gettid() };
-    u64::try_from(raw).unwrap_or(u64::MAX - 1)
 }
 
 /// How long a caller waits for the driver thread before declaring it wedged.
@@ -83,8 +70,8 @@ impl Driver {
         R: Send + 'static,
     {
         assert_ne!(
-            self.thread.load(Ordering::Acquire),
-            thread_id(),
+            self.thread.get().copied(),
+            Some(std::thread::current().id()),
             "Driver::call must not be invoked from the connection's own driver thread; \
              an interface method cannot synchronously wait for the connection that runs it"
         );
@@ -129,12 +116,6 @@ impl Driver {
             )
         })
     }
-
-    /// Whether the caller is already on the driver thread.
-    #[must_use]
-    pub fn is_self(&self) -> bool {
-        self.thread.load(Ordering::Acquire) == thread_id()
-    }
 }
 
 /// Spawn the thread that drives `connection`, returning a handle to it.
@@ -142,13 +123,13 @@ impl Driver {
 /// The driver runs until every [`Driver`] handle is dropped.
 pub fn spawn(connection: Connection, name: &str) -> std::io::Result<Driver> {
     let (jobs, queue) = async_channel::bounded::<Job>(64);
-    let thread = Arc::new(AtomicU64::new(NO_THREAD));
+    let thread = Arc::new(OnceLock::new());
     let published = Arc::clone(&thread);
     let ready = std::sync::mpsc::sync_channel(0);
     std::thread::Builder::new()
         .name(name.to_owned())
         .spawn(move || {
-            published.store(thread_id(), Ordering::Release);
+            let _ = published.set(std::thread::current().id());
             let _ = ready.0.send(());
             // One `block_on` for the thread's whole life: the connection's I/O
             // reactor runs between polls of this future.

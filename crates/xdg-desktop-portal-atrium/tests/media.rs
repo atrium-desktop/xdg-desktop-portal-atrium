@@ -131,6 +131,9 @@ impl Handler for FakeCompositor {
             PickKind::Output => PickResult::Output {
                 connector: Some("HDMI-A-1".into()),
             },
+            PickKind::Workspace => PickResult::Workspace {
+                id: atrium_portal_ipc::WorkspaceId(2),
+            },
         })
     }
 
@@ -1718,6 +1721,52 @@ fn screencast_window_selection_streams_the_window() {
     );
 }
 
+/// Three-tier Vista pick: selecting a Workspace during a monitor|window pick
+/// confirms the workspace, starts `StreamTarget::Workspace`, and publishes it
+/// as a monitor-typed PipeWire stream to consumers like OBS Studio.
+#[test]
+fn screencast_workspace_selection_streams_the_workspace() {
+    let Some(env) = headless_cast_env("hlws", Vec::new()) else {
+        return;
+    };
+    *env.fake.pick_response.lock().unwrap() = Some(PickResult::Workspace {
+        id: atrium_portal_ipc::WorkspaceId(3),
+    });
+    let session_path = create_session(&env.conn, "hlws");
+    let code = select_sources(
+        &env.conn,
+        &session_path,
+        "hlws",
+        HashMap::from([("types".to_string(), Variant::from(0b11_u32))]),
+    );
+    assert_eq!(code, 0);
+    assert_eq!(
+        env.fake.picks.lock().unwrap().as_slice(),
+        &[PickKind::Window]
+    );
+    let confirms = env.fake.confirms.lock().unwrap().clone();
+    assert_eq!(confirms.len(), 1);
+    assert!(
+        confirms[0].1.contains("record the selected workspace"),
+        "consent names the workspace: {confirms:?}"
+    );
+
+    let (code, results) = start_session(&env.conn, &session_path, "hlws");
+    assert_eq!(code, 0, "Start: {results:?}");
+    assert_eq!(stream_source_type(&results), 1);
+    assert_eq!(
+        env.fake.stream_starts.lock().unwrap().as_slice(),
+        &[(
+            Some(60),
+            StreamTarget::Workspace {
+                workspace: atrium_portal_ipc::WorkspaceId(3)
+            },
+            Some(true),
+            Some(StreamCursorMode::Hidden)
+        )]
+    );
+}
+
 /// Headless portal mode (ADR-0021): without an external prompter binary,
 /// SelectSources with monitor|window (like OBS Studio) delegates directly
 /// to the compositor's interactive Window pick and starts the stream cleanly.
@@ -1802,14 +1851,21 @@ fn screencast_headless_desktop_click_in_window_mode() {
     );
 }
 
-/// persist_mode 1 with the remember tick issues a restore token; a later
-/// session presenting it restores the selection with no chooser and no
-/// compositor consent, and Start re-issues the same token.
+/// persist_mode 2 with explicit user opt-in (`ConfirmedAndRemember`) issues a
+/// revocable on-disk restore token; a later session presenting it restores the
+/// selection with no chooser and no compositor consent, and Start re-issues the
+/// same token. The ScreenCastPermissions D-Bus interface lists the grant
+/// without leaking the token and revoking it deletes the grant and stops live
+/// sessions backed by it.
 #[test]
 fn screencast_persist_restore_round_trip() {
     // With two outputs the compositor asks which one; answering "desktop"
     // (no connector) is the whole-desktop selection, which is persistable.
-    let Some(env) = cast_env("persist", two_outputs(), &Script::default()) else {
+    let script = Script {
+        targets: vec![atrium_portal_ipc::PickResult::Output { connector: None }],
+        confirms: vec![atrium_portal_ipc::ConfirmPickResult::ConfirmedAndRemember],
+    };
+    let Some(env) = cast_env("persist", two_outputs(), &script) else {
         return;
     };
     let session_path = create_session(&env.conn, "persist1");
@@ -1819,21 +1875,21 @@ fn screencast_persist_restore_round_trip() {
         "persist1",
         HashMap::from([
             ("types".to_string(), Variant::from(1_u32)),
-            ("persist_mode".to_string(), Variant::from(1_u32)),
+            ("persist_mode".to_string(), Variant::from(2_u32)),
         ]),
     );
     assert_eq!(code, 0);
     let (code, results) = start_session(&env.conn, &session_path, "persist1");
     assert_eq!(code, 0, "Start: {results:?}");
     let persist_mode = u32::try_from(results["persist_mode"].clone()).expect("persist_mode");
-    assert_eq!(persist_mode, 1);
+    assert_eq!(persist_mode, 2);
     let token = String::try_from(results["restore_token"].clone()).expect("restore_token");
     assert_eq!(token.len(), 32);
     assert!(
         env.data_dir
             .join("atrium-portal/screencast-restore.json")
             .is_file(),
-        "the mode-1 token store landed under XDG_DATA_HOME"
+        "the mode-2 token store landed under XDG_DATA_HOME"
     );
 
     // A later session presenting the token skips every dialog.
@@ -1844,7 +1900,7 @@ fn screencast_persist_restore_round_trip() {
         "persist2",
         HashMap::from([
             ("types".to_string(), Variant::from(1_u32)),
-            ("persist_mode".to_string(), Variant::from(1_u32)),
+            ("persist_mode".to_string(), Variant::from(2_u32)),
             ("restore_token".to_string(), Variant::from(token.clone())),
         ]),
     );
@@ -1862,9 +1918,75 @@ fn screencast_persist_restore_round_trip() {
     let (code, results) = start_session(&env.conn, &restored_path, "persist2");
     assert_eq!(code, 0, "Start: {results:?}");
     let persist_mode = u32::try_from(results["persist_mode"].clone()).expect("persist_mode");
-    assert_eq!(persist_mode, 1);
+    assert_eq!(persist_mode, 2);
     let restored_token = String::try_from(results["restore_token"].clone()).expect("restore_token");
     assert_eq!(restored_token, token, "the token is re-issued unchanged");
+
+    // Management D-Bus interface lists the grant without exposing the token
+    // and revoking it removes the grant.
+    let entries: Vec<(String, String, String, String, u64, u64, u32)> = zbus::block_on(async {
+        env.conn
+            .call_method(
+                Some("org.freedesktop.impl.portal.desktop.atrium"),
+                "/org/atrium/Portal/ScreenCastPermissions",
+                Some("org.atrium.Portal.ScreenCastPermissions"),
+                "List",
+                &(),
+            )
+            .await
+            .expect("List call")
+            .body()
+            .deserialize()
+            .expect("List body")
+    });
+    assert_eq!(entries.len(), 1);
+    assert_ne!(
+        entries[0].0, token,
+        "grant_id must never equal restore_token"
+    );
+    assert_eq!(entries[0].6, 2, "two live sessions backed by this grant");
+    let revoked: bool = zbus::block_on(async {
+        env.conn
+            .call_method(
+                Some("org.freedesktop.impl.portal.desktop.atrium"),
+                "/org/atrium/Portal/ScreenCastPermissions",
+                Some("org.atrium.Portal.ScreenCastPermissions"),
+                "Revoke",
+                &(entries[0].0.as_str(),),
+            )
+            .await
+            .expect("Revoke call")
+            .body()
+            .deserialize()
+            .expect("Revoke body")
+    });
+    assert!(revoked);
+}
+
+/// Confirming without checking the remember box (`Confirmed`, not
+/// `ConfirmedAndRemember`) grants the current session only and reports
+/// `persist_mode = 0` with no `restore_token`.
+#[test]
+fn screencast_persist_requires_explicit_remember_opt_in() {
+    let Some(env) = cast_env("no-remember", two_outputs(), &Script::default()) else {
+        return;
+    };
+    let session_path = create_session(&env.conn, "norem1");
+    let code = select_sources(
+        &env.conn,
+        &session_path,
+        "norem1",
+        HashMap::from([
+            ("types".to_string(), Variant::from(1_u32)),
+            ("persist_mode".to_string(), Variant::from(2_u32)),
+        ]),
+    );
+    assert_eq!(code, 0);
+    let (code, results) = start_session(&env.conn, &session_path, "norem1");
+    assert_eq!(code, 0, "Start: {results:?}");
+    let persist_mode = u32::try_from(results["persist_mode"].clone()).expect("persist_mode");
+    assert_eq!(persist_mode, 0);
+    assert!(!results.contains_key("restore_token"));
 }
 
 /// A compositor geometry change restarts the stream with the same target,

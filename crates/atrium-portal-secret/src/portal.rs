@@ -49,11 +49,12 @@
 use std::collections::HashMap;
 use std::fs::File;
 use std::io::Write;
-use std::os::fd::{AsFd, FromRawFd, IntoRawFd};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::os::fd::{AsFd, AsRawFd};
 use std::sync::{Arc, Mutex, mpsc};
+use std::time::{Duration, Instant};
 
 use crate::native::{NativeError, SigilConnection};
+use atrium_portal_request::worker::{ActivePool, SpawnError};
 use atrium_portal_request::{PortalResponse, RequestTracker, ResponseSender, sync};
 use zbus::{Fd, ObjectPath, Variant};
 
@@ -167,14 +168,7 @@ pub(crate) fn secret_worker(rx: &mpsc::Receiver<SecretJob>, tracker: Arc<Mutex<R
     /// is a ceiling on leaked threads rather than a throughput target.
     const MAX_ACTIVE_RETRIEVALS: usize = 8;
 
-    struct ActiveGuard(Arc<AtomicUsize>);
-    impl Drop for ActiveGuard {
-        fn drop(&mut self) {
-            self.0.fetch_sub(1, Ordering::AcqRel);
-        }
-    }
-
-    let active = Arc::new(AtomicUsize::new(0));
+    let pool = ActivePool::new(MAX_ACTIVE_RETRIEVALS);
     while let Ok(SecretJob::Retrieve {
         request_path,
         app_id,
@@ -182,27 +176,23 @@ pub(crate) fn secret_worker(rx: &mpsc::Receiver<SecretJob>, tracker: Arc<Mutex<R
         reply,
     }) = rx.recv()
     {
-        if active.fetch_add(1, Ordering::AcqRel) >= MAX_ACTIVE_RETRIEVALS {
-            active.fetch_sub(1, Ordering::AcqRel);
-            log::warn!("portal: refusing RetrieveSecret: concurrency limit reached");
-            let _ = reply.send_blocking((2, HashMap::new()));
-            continue;
-        }
         let task_tracker = Arc::clone(&tracker);
-        let guard = ActiveGuard(Arc::clone(&active));
-        let spawn_failure_reply = reply.clone();
-        if let Err(error) = std::thread::Builder::new()
-            .name("atrium-portal-secret-task".to_owned())
-            .spawn(move || {
-                let _active = guard;
-                let response = run_retrieve(&task_tracker, &request_path, &app_id, fd);
-                // A dropped receiver means the caller's D-Bus call is gone;
-                // the task must not treat that as a reason to stop serving.
-                let _ = reply.send_blocking(response);
-            })
-        {
-            log::error!("portal: could not spawn the secret task: {error}");
-            let _ = spawn_failure_reply.send_blocking((2, HashMap::new()));
+        let failure_reply = reply.clone();
+        match pool.try_spawn("atrium-portal-secret-task", move || {
+            let response = run_retrieve(&task_tracker, &request_path, &app_id, fd);
+            // A dropped receiver means the caller's D-Bus call is gone;
+            // the task must not treat that as a reason to stop serving.
+            let _ = reply.send_blocking(response);
+        }) {
+            Ok(()) => {}
+            Err(SpawnError::Busy) => {
+                log::warn!("portal: refusing RetrieveSecret: concurrency limit reached");
+                let _ = failure_reply.send_blocking((2, HashMap::new()));
+            }
+            Err(SpawnError::Io(error)) => {
+                log::error!("portal: could not spawn the secret task: {error}");
+                let _ = failure_reply.send_blocking((2, HashMap::new()));
+            }
         }
     }
 }
@@ -236,8 +226,10 @@ fn run_retrieve(
     ) {
         Ok(secret) => secret,
         Err(NativeError::Locked) => {
-            log::info!("portal: sigil is locked for '{app_id}'");
-            return (1, HashMap::new());
+            log::warn!(
+                "portal: sigil vault is locked and interactive unlock is unavailable for '{app_id}'"
+            );
+            return (2, HashMap::new());
         }
         Err(NativeError::Desynced) => {
             log::error!(
@@ -301,30 +293,36 @@ fn write_secret(
     owned_fd: std::os::fd::OwnedFd,
     secret: zeroize::Zeroizing<Vec<u8>>,
 ) -> std::io::Result<()> {
-    let raw = owned_fd.into_raw_fd();
-    // SAFETY: `raw` came from `into_raw_fd` on the line above, which transfers
-    // ownership of exactly one descriptor to us; `File` takes it back and
-    // closes it on drop. No other code holds or closes it.
-    let mut file = unsafe { File::from_raw_fd(raw) };
+    let mut file = File::from(owned_fd);
 
     // Bound wait for descriptor readiness: 5 seconds is generous for a local
     // pipe or file to accept at most 4 KiB of secret material. If the client
     // passes a full pipe and never reads it, fail rather than parking the task.
-    let mut pfd = libc::pollfd {
-        fd: raw,
-        events: libc::POLLOUT,
-        revents: 0,
-    };
-    // SAFETY: poll reads one pollfd struct and does not retain the pointer.
-    let ready = unsafe { libc::poll(&mut pfd, 1, 5000) };
-    if ready < 0 {
-        return Err(std::io::Error::last_os_error());
-    }
-    if ready == 0 {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::TimedOut,
-            "timed out waiting for client descriptor to accept secret write",
-        ));
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        let timeout_ms = i32::try_from(remaining.as_millis()).unwrap_or(i32::MAX);
+        let mut pfd = libc::pollfd {
+            fd: file.as_raw_fd(),
+            events: libc::POLLOUT,
+            revents: 0,
+        };
+        // SAFETY: poll reads one pollfd struct and does not retain the pointer.
+        let ready = unsafe { libc::poll(&mut pfd, 1, timeout_ms) };
+        if ready < 0 {
+            let err = std::io::Error::last_os_error();
+            if err.kind() == std::io::ErrorKind::Interrupted && Instant::now() < deadline {
+                continue;
+            }
+            return Err(err);
+        }
+        if ready == 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "timed out waiting for client descriptor to accept secret write",
+            ));
+        }
+        break;
     }
 
     file.write_all(secret.as_slice())?;

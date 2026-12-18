@@ -1,6 +1,6 @@
 [package]
 name = "atrium-portal-ipc"
-description = "Narrow Tessera IPC v29 client and contract tests for compositor-owned portal resources"
+description = "Narrow Tessera IPC v46 client and contract tests for compositor-owned portal resources"
 readme = "README.md"
 publish = false
 version.workspace = true

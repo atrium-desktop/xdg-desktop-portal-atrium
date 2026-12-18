@@ -19,7 +19,7 @@ pub use client::{Client, StreamFrame, StreamMessage, StreamPayload, StreamSlot, 
 pub use schema::{
     AccentColor, AppPickResult, ColorScheme, Command, ConfirmPickResult, ConnectionCapabilities,
     Contrast, DesktopPreferences, Event, LOCAL_PORTAL_SCOPE, LeaseGrant, MIN_PROTOCOL_VERSION,
-    OutputInfo, OutputKind, OutputMode, PROTOCOL_VERSION, PickKind, PickResult, Point, Rect, Scale,
-    SettingsSnapshot, Size, StreamCursorMode, StreamPixelFormat, StreamTarget, VirtualOutputSpec,
-    WindowId,
+    OutputId, OutputInfo, OutputKind, OutputMode, OutputSnapshot, PROTOCOL_VERSION, PickKind,
+    PickResult, Point, Rect, Scale, SettingsSnapshot, Size, StreamCursorMode, StreamPixelFormat,
+    StreamTarget, VirtualOutputSpec, WindowId, WorkspaceEntry, WorkspaceId, WorkspaceSnapshot,
 };

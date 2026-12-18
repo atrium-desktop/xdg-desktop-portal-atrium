@@ -3,15 +3,13 @@
 //!
 //! Resolution is entirely in-process: `file://` URIs percent-decode to a
 //! path and take their content type from the shared-mime-info glob
-//! databases ([`crate::apps`]); every other well-formed scheme maps to
+//! databases ([`atrium_portal_apps`]); every other well-formed scheme maps to
 //! `x-scheme-handler/<scheme>`. With `ask=false` (the default) a configured
 //! default application launches directly; otherwise the same one-shot
 //! compositor PickApp chrome AppChooser uses offers every registered
-//! application, with the backend's "Remember this choice" checkbox
-//! recording the selection as the content type's default. Answering 0
-//! means launched, 1 means the user cancelled the chooser, 2 means the
-//! URI was malformed, nothing can open the content type, or the launch
-//! failed.
+//! application. Answering 0 means launched, 1 means the user cancelled the
+//! chooser, 2 means the URI was malformed, nothing can open the content type,
+//! or the launch failed.
 //!
 //! Deliberate limitations, matching the rest of the backend:
 //!
@@ -32,9 +30,9 @@ use std::sync::{Arc, Mutex, mpsc};
 
 use zbus::{ObjectPath, OwnedFd, Variant};
 
-use crate::app_chooser::{AppChoice, ChooseAppRequest};
 use crate::{ipc, uri};
 use atrium_portal_apps::{self as apps, AppDirs, AppInfo};
+use atrium_portal_request::worker::{ActivePool, SpawnError};
 use atrium_portal_request::{PortalResponse, RequestTracker, ResponseSender, sync};
 
 /// URIs past this size are rejected outright.
@@ -244,7 +242,7 @@ fn content_type_for(dirs: &AppDirs, uri: &str) -> Result<String, String> {
 #[derive(Debug, PartialEq, Eq)]
 enum Decision {
     Launch(AppInfo),
-    Choose(Vec<AppChoice>),
+    Choose(Vec<String>),
     Nothing,
 }
 
@@ -258,7 +256,7 @@ fn decide(dirs: &AppDirs, content_type: &str, ask: bool) -> Decision {
     if !ask && let Some(app) = default {
         return Decision::Launch(app);
     }
-    let candidates: Vec<AppChoice> = dirs
+    let candidates: Vec<String> = dirs
         .apps_for_content_type(content_type)
         .into_iter()
         .filter(|app| {
@@ -270,11 +268,7 @@ fn decide(dirs: &AppDirs, content_type: &str, ask: bool) -> Decision {
             }
             !app.terminal
         })
-        .map(|app| AppChoice {
-            id: app.id,
-            name: app.name,
-            icon: app.icon,
-        })
+        .map(|app| app.id)
         .collect();
     if candidates.is_empty() {
         return Decision::Nothing;
@@ -301,13 +295,7 @@ pub(crate) fn open_uri_worker(
     tracker: Arc<Mutex<RequestTracker>>,
 ) {
     const MAX_ACTIVE_OPEN_REQUESTS: usize = 32;
-    struct ActiveGuard(Arc<std::sync::atomic::AtomicUsize>);
-    impl Drop for ActiveGuard {
-        fn drop(&mut self) {
-            self.0.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
-        }
-    }
-    let active = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let pool = ActivePool::new(MAX_ACTIVE_OPEN_REQUESTS);
     while let Ok(OpenUriJob::Open {
         request_path,
         app_id,
@@ -318,39 +306,35 @@ pub(crate) fn open_uri_worker(
         reply,
     }) = rx.recv()
     {
-        if active.fetch_add(1, std::sync::atomic::Ordering::AcqRel) >= MAX_ACTIVE_OPEN_REQUESTS {
-            active.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
-            log::warn!("portal: refusing OpenURI request: concurrency limit reached");
-            let _ = reply.send_blocking((2, HashMap::new()));
-            continue;
-        }
         let task_tracker = Arc::clone(&tracker);
-        let active_guard = ActiveGuard(Arc::clone(&active));
-        let spawn_failure_reply = reply.clone();
-        if let Err(error) = std::thread::Builder::new()
-            .name("atrium-portal-open-uri-task".to_owned())
-            .spawn(move || {
-                let _active = active_guard;
-                let result = run_open(
-                    &task_tracker,
-                    &request_path,
-                    &app_id,
-                    &uri,
-                    &content_type,
-                    parent_window,
-                    ask,
-                );
-                let _ = reply.send_blocking(result);
-            })
-        {
-            log::error!("portal: could not spawn OpenURI task: {error}");
-            let _ = spawn_failure_reply.send_blocking((2, HashMap::new()));
+        let failure_reply = reply.clone();
+        match pool.try_spawn("atrium-portal-open-uri-task", move || {
+            let result = run_open(
+                &task_tracker,
+                &request_path,
+                &app_id,
+                &uri,
+                &content_type,
+                parent_window,
+                ask,
+            );
+            let _ = reply.send_blocking(result);
+        }) {
+            Ok(()) => {}
+            Err(SpawnError::Busy) => {
+                log::warn!("portal: refusing OpenURI request: concurrency limit reached");
+                let _ = failure_reply.send_blocking((2, HashMap::new()));
+            }
+            Err(SpawnError::Io(error)) => {
+                log::error!("portal: could not spawn OpenURI task: {error}");
+                let _ = failure_reply.send_blocking((2, HashMap::new()));
+            }
         }
     }
 }
 
 /// Execute one request: launch the default, or show the chooser and launch
-/// the selection (recording it when the remember checkbox was ticked).
+/// the selection.
 #[allow(clippy::too_many_arguments)]
 fn run_open(
     tracker: &Arc<Mutex<RequestTracker>>,
@@ -401,19 +385,13 @@ fn run_chooser(
     uri: &str,
     content_type: &str,
     parent_window: Option<String>,
-    candidates: Vec<AppChoice>,
+    candidates: Vec<String>,
 ) -> (u32, HashMap<String, Variant<'static>>) {
-    let request = ChooseAppRequest {
-        app_id: app_id.to_owned(),
-        title: "Open With".to_owned(),
-        content_type: content_type.to_owned(),
-        parent_window,
-        apps: candidates,
-        last_choice: AppDirs::from_env()
-            .default_app(content_type)
-            .map(|app| app.id),
-    };
-    if let Err(error) = request.validate() {
+    if content_type.trim().is_empty() {
+        log::warn!("portal: invalid OpenURI chooser request: content type must not be empty");
+        return (2, HashMap::new());
+    }
+    if let Err(error) = ipc::validate_app_choice_ids(&candidates) {
         log::warn!("portal: invalid OpenURI chooser request: {error}");
         return (2, HashMap::new());
     }
@@ -421,7 +399,7 @@ fn run_chooser(
     // The compositor renders the picker (ADR-0026). A non-empty parent
     // window names the surface that asked; the compositor parents its own
     // chrome.
-    if request.parent_window.is_some() {
+    if parent_window.is_some() {
         log::debug!("portal: OpenURI parent window is compositor-owned");
     }
     let socket = match ipc::compositor_socket() {
@@ -431,12 +409,14 @@ fn run_chooser(
             return (2, HashMap::new());
         }
     };
-    let choices: Vec<String> = request.apps.iter().map(|app| app.id.clone()).collect();
+    let last_choice = AppDirs::from_env()
+        .default_app(content_type)
+        .map(|app| app.id);
     let answered = ipc::request_app_choice(
         &socket,
-        choices,
+        candidates.clone(),
         Some(format!("Open {content_type}")),
-        request.last_choice.clone(),
+        last_choice,
     );
     match answered {
         Ok(atrium_portal_ipc::AppPickResult::App { id }) => {
@@ -444,7 +424,7 @@ fn run_chooser(
             if sync::lock(tracker, "open uri tracker").was_closed(request_path) {
                 return (1, HashMap::new());
             }
-            if !request.apps.iter().any(|app| app.id == id) {
+            if !candidates.iter().any(|candidate| candidate == &id) {
                 log::warn!("portal: compositor chose an unoffered application {id:?}");
                 return (2, HashMap::new());
             }
@@ -599,7 +579,7 @@ mod tests {
         match decide(dirs, "text/plain", false) {
             Decision::Choose(candidates) => {
                 assert_eq!(candidates.len(), 1);
-                assert_eq!(candidates[0].id, "editor.desktop");
+                assert_eq!(candidates[0], "editor.desktop");
             }
             other => panic!("expected the chooser, got {other:?}"),
         }
@@ -615,7 +595,7 @@ mod tests {
         }
         match decide(dirs, "text/plain", true) {
             Decision::Choose(candidates) => {
-                assert_eq!(candidates[0].id, "editor.desktop")
+                assert_eq!(candidates[0], "editor.desktop")
             }
             other => panic!("expected the chooser, got {other:?}"),
         }
@@ -633,7 +613,7 @@ mod tests {
         let Decision::Choose(candidates) = decide(&fixture.dirs, "text/plain", false) else {
             panic!("expected the chooser");
         };
-        assert!(candidates.iter().all(|app| app.id != "shell-view.desktop"));
+        assert!(candidates.iter().all(|id| id != "shell-view.desktop"));
     }
 
     #[test]

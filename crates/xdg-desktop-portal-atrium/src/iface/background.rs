@@ -209,13 +209,6 @@ fn consent_body(app_id: &str, reason: &str, autostart: bool) -> String {
     body
 }
 
-/// The autostart entry's path under the given config root.
-fn autostart_entry_path(config_dir: &Path, app_id: &str) -> PathBuf {
-    config_dir
-        .join("autostart")
-        .join(format!("{app_id}.desktop"))
-}
-
 /// Render one argument for the `Exec=` line. Arguments made entirely of
 /// unreserved characters pass through; anything else is double-quoted with
 /// the spec's reserved characters (`"`, `` ` ``, `$`, `\`)
@@ -264,42 +257,17 @@ fn render_desktop_entry(app_id: &str, spec: &AutostartSpec) -> String {
 }
 
 /// Write the autostart entry under `config_dir`, atomically (temp file plus
-/// rename) with 0644 permissions, overwriting any previous grant.
+/// rename with `O_NOFOLLOW` directory verification and parent-dir fsync) with
+/// 0644 permissions, overwriting any previous grant.
 fn write_autostart_entry(
     config_dir: &Path,
     app_id: &str,
     spec: &AutostartSpec,
 ) -> std::io::Result<PathBuf> {
-    use std::io::Write as _;
-    use std::os::unix::fs::OpenOptionsExt as _;
-    let path = autostart_entry_path(config_dir, app_id);
-    // `autostart_entry_path` always appends `autostart/<id>.desktop`, so the
-    // parent exists by construction. Deriving it from the same expression the
-    // path builder used keeps that true without an `expect` in a request path.
     let directory = config_dir.join("autostart");
-    std::fs::create_dir_all(&directory)?;
-    let suffix = rand::random::<u64>();
-    let temporary = directory.join(format!(".{app_id}.desktop.atrium-{suffix:016x}.tmp"));
+    let filename = format!("{app_id}.desktop");
     let content = render_desktop_entry(app_id, spec);
-    let result = (|| {
-        use std::os::unix::fs::PermissionsExt as _;
-        let mut file = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o644)
-            .open(&temporary)?;
-        file.write_all(content.as_bytes())?;
-        file.sync_all()?;
-        // fchmod explicitly sets 0o644, which open's mode alone cannot guarantee
-        // when the process runs under a strict umask (e.g. 0077).
-        file.set_permissions(std::fs::Permissions::from_mode(0o644))?;
-        std::fs::rename(&temporary, &path)
-    })();
-    if result.is_err() {
-        let _ = std::fs::remove_file(&temporary);
-    }
-    result?;
-    Ok(path)
+    crate::fsx::atomic::write_atomic_with_mode(&directory, &filename, content.as_bytes(), 0o644)
 }
 
 /// The results dictionary for a grant.
@@ -317,13 +285,7 @@ pub(crate) fn background_worker(
     tracker: Arc<Mutex<RequestTracker>>,
 ) {
     const MAX_ACTIVE_BACKGROUND_REQUESTS: usize = 32;
-    struct ActiveGuard(Arc<std::sync::atomic::AtomicUsize>);
-    impl Drop for ActiveGuard {
-        fn drop(&mut self) {
-            self.0.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
-        }
-    }
-    let active = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let pool = atrium_portal_request::worker::ActivePool::new(MAX_ACTIVE_BACKGROUND_REQUESTS);
     while let Ok(BackgroundJob::Request {
         request_path,
         app_id,
@@ -332,27 +294,21 @@ pub(crate) fn background_worker(
         reply,
     }) = rx.recv()
     {
-        if active.fetch_add(1, std::sync::atomic::Ordering::AcqRel)
-            >= MAX_ACTIVE_BACKGROUND_REQUESTS
-        {
-            active.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
-            log::warn!("portal: refusing Background request: concurrency limit reached");
-            let _ = reply.send_blocking((2, HashMap::new()));
-            continue;
-        }
         let task_tracker = Arc::clone(&tracker);
-        let active_guard = ActiveGuard(Arc::clone(&active));
-        let spawn_failure_reply = reply.clone();
-        if let Err(error) = std::thread::Builder::new()
-            .name("atrium-portal-background-task".to_owned())
-            .spawn(move || {
-                let _active = active_guard;
-                let result = run_request(&task_tracker, &request_path, &app_id, prompt, autostart);
-                let _ = reply.send_blocking(result);
-            })
-        {
-            log::error!("portal: could not spawn Background task: {error}");
-            let _ = spawn_failure_reply.send_blocking((2, HashMap::new()));
+        let failure_reply = reply.clone();
+        match pool.try_spawn("atrium-portal-background-task", move || {
+            let result = run_request(&task_tracker, &request_path, &app_id, prompt, autostart);
+            let _ = reply.send_blocking(result);
+        }) {
+            Ok(()) => {}
+            Err(atrium_portal_request::worker::SpawnError::Busy) => {
+                log::warn!("portal: refusing Background request: concurrency limit reached");
+                let _ = failure_reply.send_blocking((2, HashMap::new()));
+            }
+            Err(atrium_portal_request::worker::SpawnError::Io(error)) => {
+                log::error!("portal: could not spawn Background task: {error}");
+                let _ = failure_reply.send_blocking((2, HashMap::new()));
+            }
         }
     }
 }

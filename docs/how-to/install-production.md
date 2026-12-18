@@ -12,7 +12,7 @@ Runtime components, none of which is a build dependency:
 | Component | Needed for | Without it |
 |---|---|---|
 | **arca** `v0.2.18`+ | the `FileChooser` dialog (`arca --chooser-prompt`, contract v1) | `FileChooser` answers failure code 2 and logs that arca was not found or spoke another contract version |
-| **Tessera** (protocol ≥ 24) | every compositor-owned function; prompts need 14/16 | the affected interfaces answer failure code 2 |
+| **Tessera** (protocol ≥ 24) | every compositor-owned function (settings, capture, prompts, ScreenCast, notifications, wallpaper) | the affected interfaces answer failure code 2 |
 | **sigil** `v1.4.3`+ | the `Secret` portal | `Secret` requests fail; an older sigil does not prompt for unlock |
 | **WirePlumber** | `ScreenCast` streams | `ScreenCast.Start` fails |
 | `xdg-email` | the `Email` portal hand-off | `Email` fails |
@@ -140,8 +140,9 @@ backend:
 5. Re-validate the interface list as in
    [Validate the Installation](#validate-the-installation). The output must
    list the native interfaces only; interfaces that used to fall back
-   (Inhibit, AppChooser, Notification, DynamicLauncher, Wallpaper, Access,
-   OpenURI, Background, Print) are now served by the Tessera backend itself.
+   (Inhibit, AppChooser, Notification, Wallpaper, Access, OpenURI, Background,
+   Print) are now served by the Atrium backend itself (`DynamicLauncher` was
+   retired by [ADR-0026](../adr/0026-prompter-process-retirement.md)).
 
 ## Back Up or Migrate Secrets
 

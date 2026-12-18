@@ -33,6 +33,7 @@ use zbus::{ObjectPath, Variant};
 
 use crate::ipc;
 use atrium_portal_apps::{AppDirs, AppInfo};
+use atrium_portal_request::worker::{ActivePool, SpawnError};
 use atrium_portal_request::{PortalResponse, RequestTracker, ResponseSender, sync};
 
 /// One application offered to the user.
@@ -68,24 +69,13 @@ impl ChooseAppRequest {
         if self.title.trim().is_empty() || self.content_type.trim().is_empty() {
             return Err("app chooser title and content type must not be empty".into());
         }
-        if self.apps.is_empty() || self.apps.len() > MAX_CANDIDATES {
-            return Err(format!("app chooser needs 1..={MAX_CANDIDATES} candidates"));
-        }
-        let mut ids = std::collections::BTreeSet::new();
-        for app in &self.apps {
-            if app.id.is_empty() || app.id.contains('\0') {
-                return Err("app ids must be non-empty and NUL-free".into());
-            }
-            if !ids.insert(app.id.as_str()) {
-                return Err(format!("duplicate app candidate {:?}", app.id));
-            }
-        }
-        Ok(())
+        let ids: Vec<&str> = self.apps.iter().map(|app| app.id.as_str()).collect();
+        ipc::validate_app_choice_ids(&ids)
     }
 }
 
 /// Candidate and embedded-choice caps.
-const MAX_CANDIDATES: usize = 64;
+const MAX_CANDIDATES: usize = ipc::MAX_APP_CHOICE_CANDIDATES;
 const MAX_CHOICES: usize = 16;
 
 /// One choose-application request handed from the bus method to the worker.
@@ -306,13 +296,7 @@ pub(crate) fn app_chooser_worker(
     tracker: Arc<Mutex<RequestTracker>>,
 ) {
     const MAX_ACTIVE_APP_CHOOSERS: usize = 32;
-    struct ActiveGuard(Arc<std::sync::atomic::AtomicUsize>);
-    impl Drop for ActiveGuard {
-        fn drop(&mut self) {
-            self.0.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
-        }
-    }
-    let active = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let pool = ActivePool::new(MAX_ACTIVE_APP_CHOOSERS);
     while let Ok(AppChooserJob::Choose {
         request_path,
         app_id,
@@ -320,31 +304,26 @@ pub(crate) fn app_chooser_worker(
         reply,
     }) = rx.recv()
     {
-        if active.fetch_add(1, std::sync::atomic::Ordering::AcqRel) >= MAX_ACTIVE_APP_CHOOSERS {
-            active.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
-            log::warn!("portal: refusing AppChooser request: concurrency limit reached");
-            let _ = reply.send_blocking((2, HashMap::new()));
-            continue;
-        }
         let task_tracker = Arc::clone(&tracker);
-        let active_guard = ActiveGuard(Arc::clone(&active));
-        let spawn_failure_reply = reply.clone();
-        if let Err(error) = std::thread::Builder::new()
-            .name("atrium-portal-app-chooser-task".to_owned())
-            .spawn(move || {
-                let _active = active_guard;
-                let result = run_dialog(&task_tracker, &request_path, &app_id, request);
-                let _ = reply.send_blocking(result);
-            })
-        {
-            log::error!("portal: could not spawn AppChooser task: {error}");
-            let _ = spawn_failure_reply.send_blocking((2, HashMap::new()));
+        let failure_reply = reply.clone();
+        match pool.try_spawn("atrium-portal-app-chooser-task", move || {
+            let result = run_dialog(&task_tracker, &request_path, &app_id, request);
+            let _ = reply.send_blocking(result);
+        }) {
+            Ok(()) => {}
+            Err(SpawnError::Busy) => {
+                log::warn!("portal: refusing AppChooser request: concurrency limit reached");
+                let _ = failure_reply.send_blocking((2, HashMap::new()));
+            }
+            Err(SpawnError::Io(error)) => {
+                log::error!("portal: could not spawn AppChooser task: {error}");
+                let _ = failure_reply.send_blocking((2, HashMap::new()));
+            }
         }
     }
 }
 
-/// Execute one request: show the chooser dialog, then relay the selection
-/// (recording it as the default when the remember checkbox was ticked).
+/// Execute one request: show the chooser dialog and relay the selection.
 fn run_dialog(
     tracker: &Arc<Mutex<RequestTracker>>,
     request_path: &str,

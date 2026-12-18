@@ -218,6 +218,37 @@ impl SessionRegistry {
         }
         paths
     }
+
+    /// Count live or starting sessions backed by `token`.
+    pub(crate) fn active_count_for_token(&self, token: &str) -> u32 {
+        self.sessions
+            .values()
+            .filter(|session| {
+                (session.starting || session.cast_thread.is_some())
+                    && session
+                        .persist_grant
+                        .as_ref()
+                        .is_some_and(|(_, grant_token)| grant_token == token)
+            })
+            .count() as u32
+    }
+
+    /// Return the session paths backed by any token in `tokens`.
+    pub(crate) fn paths_for_tokens(&self, tokens: &[String]) -> Vec<String> {
+        if tokens.is_empty() {
+            return Vec::new();
+        }
+        self.sessions
+            .iter()
+            .filter(|(_, session)| {
+                session
+                    .persist_grant
+                    .as_ref()
+                    .is_some_and(|(_, grant_token)| tokens.iter().any(|t| t == grant_token))
+            })
+            .map(|(path, _)| path.clone())
+            .collect()
+    }
 }
 
 /// Stop and join a detached cast without holding the session-registry lock.

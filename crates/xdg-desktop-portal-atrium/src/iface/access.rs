@@ -164,13 +164,7 @@ fn dialog_request(
 /// prompt open cannot head-of-line block every other Access request.
 pub(crate) fn access_worker(rx: &mpsc::Receiver<AccessJob>, tracker: Arc<Mutex<RequestTracker>>) {
     const MAX_ACTIVE_ACCESS_REQUESTS: usize = 32;
-    struct ActiveGuard(Arc<std::sync::atomic::AtomicUsize>);
-    impl Drop for ActiveGuard {
-        fn drop(&mut self) {
-            self.0.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
-        }
-    }
-    let active = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let pool = atrium_portal_request::worker::ActivePool::new(MAX_ACTIVE_ACCESS_REQUESTS);
     while let Ok(AccessJob::Dialog {
         request_path,
         app_id,
@@ -178,25 +172,21 @@ pub(crate) fn access_worker(rx: &mpsc::Receiver<AccessJob>, tracker: Arc<Mutex<R
         reply,
     }) = rx.recv()
     {
-        if active.fetch_add(1, std::sync::atomic::Ordering::AcqRel) >= MAX_ACTIVE_ACCESS_REQUESTS {
-            active.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
-            log::warn!("portal: refusing Access request: concurrency limit reached");
-            let _ = reply.send_blocking((2, HashMap::new()));
-            continue;
-        }
         let task_tracker = Arc::clone(&tracker);
-        let active_guard = ActiveGuard(Arc::clone(&active));
-        let spawn_failure_reply = reply.clone();
-        if let Err(error) = std::thread::Builder::new()
-            .name("atrium-portal-access-task".to_owned())
-            .spawn(move || {
-                let _active = active_guard;
-                let result = run_dialog(&task_tracker, &request_path, &app_id, prompt);
-                let _ = reply.send_blocking(result);
-            })
-        {
-            log::error!("portal: could not spawn Access task: {error}");
-            let _ = spawn_failure_reply.send_blocking((2, HashMap::new()));
+        let failure_reply = reply.clone();
+        match pool.try_spawn("atrium-portal-access-task", move || {
+            let result = run_dialog(&task_tracker, &request_path, &app_id, prompt);
+            let _ = reply.send_blocking(result);
+        }) {
+            Ok(()) => {}
+            Err(atrium_portal_request::worker::SpawnError::Busy) => {
+                log::warn!("portal: refusing Access request: concurrency limit reached");
+                let _ = failure_reply.send_blocking((2, HashMap::new()));
+            }
+            Err(atrium_portal_request::worker::SpawnError::Io(error)) => {
+                log::error!("portal: could not spawn Access task: {error}");
+                let _ = failure_reply.send_blocking((2, HashMap::new()));
+            }
         }
     }
 }

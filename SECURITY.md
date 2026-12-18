@@ -65,6 +65,15 @@ caller-chosen. Consequences worth stating plainly:
   may only carry a protocol constant or a non-secret policy flag; anything
   sensitive must be a method. `properties_are_public_and_must_stay_insensitive`
   pins the currently exposed properties so a future sensitive one fails there.
+- **Deliberate read-only and user-session management exemptions.**
+  `org.freedesktop.impl.portal.Settings` (`Read`, `ReadAll`) serves only
+  non-sensitive public desktop appearance preferences (`color-scheme`,
+  `accent-color`, `contrast`) with no side effects.
+  `org.atrium.Portal.ScreenCastPermissions` at
+  `/org/atrium/Portal/ScreenCastPermissions` (`List`, `Revoke`, `RevokeAll`) is
+  a same-user session management surface for auditing and revoking persisted
+  ScreenCast restore grants; `List` exposes only public `grant_id` metadata and
+  never returns raw `restore_token` secrets.
 
 ### Same-User Processes
 
@@ -80,8 +89,9 @@ this backend's.
 The vault is owned and enforced by the sigil daemon: at-rest encryption,
 key derivation, unlock, and the logind session-lock binding are sigil's
 responsibilities, maintained in the sigil repository. The portal never
-reads vault files and holds no master key; a locked or absent sigil daemon
-surfaces as the portal response codes (1 cancelled / 2 error), never as a
+reads vault files and holds no master key; a locked (when interactive unlock is
+unavailable) or absent sigil daemon surfaces as portal error response code `2`,
+while a user-dismissed unlock prompt surfaces as cancelled (`1`), never as a
 fallback implementation. Its IPC socket lives at
 `$XDG_RUNTIME_DIR/sigil/native.sock` inside the user's runtime directory —
 a same-uid artifact like everything else there.

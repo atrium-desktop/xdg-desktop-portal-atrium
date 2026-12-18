@@ -66,17 +66,7 @@ pub(crate) struct NotificationIface {
     live: std::sync::Arc<std::sync::Mutex<LiveNotifications>>,
     /// Deliveries currently in flight, bounded by
     /// [`MAX_IN_FLIGHT_DELIVERIES`].
-    in_flight: std::sync::Arc<std::sync::atomic::AtomicUsize>,
-}
-
-/// Decrements the in-flight delivery count however the delivery ends,
-/// including on a panic in the delivery thread.
-struct InFlightGuard(std::sync::Arc<std::sync::atomic::AtomicUsize>);
-
-impl Drop for InFlightGuard {
-    fn drop(&mut self) {
-        self.0.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
-    }
+    in_flight: atrium_portal_request::worker::ActivePool,
 }
 
 impl NotificationIface {
@@ -87,7 +77,7 @@ impl NotificationIface {
         Self {
             live,
             callers,
-            in_flight: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            in_flight: atrium_portal_request::worker::ActivePool::new(MAX_IN_FLIGHT_DELIVERIES),
         }
     }
 }
@@ -111,42 +101,25 @@ impl NotificationIface {
         log::info!("portal: AddNotification for '{app_id}' id '{id}'");
         let parsed =
             parse_notification(app_id, id, &notification).map_err(zbus::fdo::Error::InvalidArgs)?;
-        // Reserve a delivery slot *before* spawning: the thread and its
-        // compositor connection are what must be bounded, and `AddNotification`
-        // returns nothing to report a refusal to, so exceeding the bound is
-        // logged and dropped the way a full id queue already is.
-        if self
-            .in_flight
-            .fetch_add(1, std::sync::atomic::Ordering::AcqRel)
-            >= MAX_IN_FLIGHT_DELIVERIES
-        {
-            self.in_flight
-                .fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
-            log::warn!(
-                "portal: {MAX_IN_FLIGHT_DELIVERIES} notification deliveries are already in \
-                 flight; dropping id '{id}'"
-            );
-            return Ok(());
-        }
         let live = std::sync::Arc::clone(&self.live);
-        let in_flight = std::sync::Arc::clone(&self.in_flight);
         // AddNotification has no error return, so the compositor round-trip
         // runs on a short-lived thread: a wedged compositor must not stall a
         // zbus executor thread that other interfaces share.
-        std::thread::Builder::new()
-            .name("atrium-portal-notify".to_owned())
-            .spawn(move || {
-                let _reserved = InFlightGuard(in_flight);
-                deliver(&live, parsed);
-            })
-            .map(|_| ())
-            .map_err(|error| {
-                // The reservation is released by the guard the thread never
-                // took ownership of; undo it here.
-                self.in_flight
-                    .fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
-                zbus::fdo::Error::Failed(format!("notify thread: {error}"))
-            })
+        match self.in_flight.try_spawn("atrium-portal-notify", move || {
+            deliver(&live, parsed);
+        }) {
+            Ok(()) => Ok(()),
+            Err(atrium_portal_request::worker::SpawnError::Busy) => {
+                log::warn!(
+                    "portal: {MAX_IN_FLIGHT_DELIVERIES} notification deliveries are already in \
+                     flight; dropping id '{id}'"
+                );
+                Ok(())
+            }
+            Err(atrium_portal_request::worker::SpawnError::Io(error)) => {
+                Err(zbus::fdo::Error::Failed(format!("notify thread: {error}")))
+            }
+        }
     }
 
     async fn remove_notification(
@@ -166,7 +139,8 @@ impl NotificationIface {
             // Withdrawing a malformed or unknown id is a no-op success.
             return Ok(());
         }
-        let tracked = crate::notification::lock_live(&self.live).remove(app_id, id);
+        let tracked =
+            atrium_portal_request::sync::lock(&self.live, "live notifications").remove(app_id, id);
         if tracked {
             log::info!(
                 "portal: notification '{id}' is withdrawn from the portal but remains visible \
@@ -201,24 +175,28 @@ pub(crate) struct Notification {
 
 /// Deliver one notification and record it against the caps.
 fn deliver(live: &std::sync::Arc<std::sync::Mutex<LiveNotifications>>, notification: Notification) {
-    if crate::notification::lock_live(live).total() >= MAX_TOTAL_IDS {
-        log::warn!(
-            "portal: notification limit of {MAX_TOTAL_IDS} reached; dropping id '{}'",
-            notification.external_id
-        );
-        return;
-    }
     let app_id = notification.app_id.clone().unwrap_or_default();
-    let evicted = crate::notification::lock_live(live).track(&app_id, &notification.external_id);
-    if let Some(evicted) = evicted {
-        log::info!("portal: per-app notification cap; forgetting oldest id '{evicted}'");
-        crate::notification::lock_live(live).remove(&app_id, &evicted);
+    match atrium_portal_request::sync::lock(live, "live notifications")
+        .try_track(&app_id, &notification.external_id)
+    {
+        Ok(Some(evicted)) => {
+            log::info!("portal: per-app notification cap; forgetting oldest id '{evicted}'");
+        }
+        Ok(None) => {}
+        Err(()) => {
+            log::warn!(
+                "portal: notification limit of {MAX_TOTAL_IDS} reached; dropping id '{}'",
+                notification.external_id
+            );
+            return;
+        }
     }
     let socket = match ipc::compositor_socket() {
         Ok(socket) => socket,
         Err(error) => {
             log::warn!("portal: cannot deliver notification: {error}");
-            crate::notification::lock_live(live).remove(&app_id, &notification.external_id);
+            atrium_portal_request::sync::lock(live, "live notifications")
+                .remove(&app_id, &notification.external_id);
             return;
         }
     };
@@ -233,17 +211,9 @@ fn deliver(live: &std::sync::Arc<std::sync::Mutex<LiveNotifications>>, notificat
             "portal: could not deliver notification '{}': {error}",
             notification.external_id
         );
-        crate::notification::lock_live(live).remove(&app_id, &notification.external_id);
+        atrium_portal_request::sync::lock(live, "live notifications")
+            .remove(&app_id, &notification.external_id);
     }
-}
-
-/// Lock the shared live-id map, recovering from a poisoned mutex: the map is
-/// pure bookkeeping, and a panicking delivery thread must not turn every later
-/// notification into a crash (the [`crate::ipc`] worker policy).
-pub(crate) fn lock_live(
-    live: &std::sync::Arc<std::sync::Mutex<LiveNotifications>>,
-) -> std::sync::MutexGuard<'_, LiveNotifications> {
-    live.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
 /// Portal ids become compositor keys: bounded and control-free.
@@ -318,28 +288,30 @@ fn strip_markup(markup: &str) -> String {
             '&' => {
                 let mut entity = String::new();
                 while let Some(&next) = chars.peek() {
-                    if next == ';' || entity.len() > 8 {
+                    if !next.is_ascii_alphanumeric() && next != '#' || entity.len() > 8 {
                         break;
                     }
                     entity.push(next);
                     chars.next();
                 }
-                if chars.peek() == Some(&';') {
+                let has_semicolon = chars.peek() == Some(&';');
+                if has_semicolon {
                     chars.next();
                 }
-                match entity.as_str() {
-                    "amp" => out.push('&'),
-                    "lt" => out.push('<'),
-                    "gt" => out.push('>'),
-                    "quot" => out.push('"'),
-                    "apos" => out.push('\''),
+                match (has_semicolon, entity.as_str()) {
+                    (true, "amp") => out.push('&'),
+                    (true, "lt") => out.push('<'),
+                    (true, "gt") => out.push('>'),
+                    (true, "quot") => out.push('"'),
+                    (true, "apos") => out.push('\''),
                     _ => {
                         out.push('&');
                         out.push_str(&entity);
-                        out.push(';');
+                        if has_semicolon {
+                            out.push(';');
+                        }
                     }
                 }
-                let _ = character;
             }
             other => out.push(other),
         }
@@ -361,6 +333,20 @@ pub(crate) struct LiveNotifications {
 impl LiveNotifications {
     pub(crate) fn total(&self) -> usize {
         self.per_app.values().map(VecDeque::len).sum()
+    }
+
+    /// Atomically enforce the global cap and track a notification (id reuse
+    /// keeps its position); returns `Ok(Some(evicted))` when the per-app cap
+    /// forced an eviction, or `Err(())` when the global cap would be exceeded.
+    pub(crate) fn try_track(&mut self, app_id: &str, id: &str) -> Result<Option<String>, ()> {
+        let already_tracked = self
+            .per_app
+            .get(app_id)
+            .is_some_and(|ids| ids.iter().any(|existing| existing == id));
+        if !already_tracked && self.total() >= MAX_TOTAL_IDS {
+            return Err(());
+        }
+        Ok(self.track(app_id, id))
     }
 
     /// Track a notification (id reuse keeps its position); returns the app's
@@ -436,6 +422,14 @@ mod tests {
         )
         .unwrap();
         assert_eq!(parsed.body, "bold & plain");
+
+        let bare = parse_notification(
+            "app",
+            "1",
+            &map(&[("markup-body", Variant::from("Tom & Jerry &amp; friends"))]),
+        )
+        .unwrap();
+        assert_eq!(bare.body, "Tom & Jerry & friends");
 
         let parsed = parse_notification(
             "app",

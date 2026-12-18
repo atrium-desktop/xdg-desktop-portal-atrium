@@ -8,7 +8,7 @@
 //! codes, never as a missing advertised interface.
 
 pub mod native;
-pub mod portal;
+mod portal;
 
 use std::sync::{Arc, Mutex};
 

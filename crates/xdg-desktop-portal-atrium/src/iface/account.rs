@@ -110,13 +110,7 @@ fn account_reason(options: &HashMap<String, Variant<'_>>) -> Result<Option<Strin
 /// prompt open cannot head-of-line block every other Account request.
 pub(crate) fn account_worker(rx: &mpsc::Receiver<AccountJob>, tracker: Arc<Mutex<RequestTracker>>) {
     const MAX_ACTIVE_ACCOUNT_REQUESTS: usize = 32;
-    struct ActiveGuard(Arc<std::sync::atomic::AtomicUsize>);
-    impl Drop for ActiveGuard {
-        fn drop(&mut self) {
-            self.0.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
-        }
-    }
-    let active = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let pool = atrium_portal_request::worker::ActivePool::new(MAX_ACTIVE_ACCOUNT_REQUESTS);
     while let Ok(AccountJob::GetUserInformation {
         request_path,
         app_id,
@@ -125,26 +119,21 @@ pub(crate) fn account_worker(rx: &mpsc::Receiver<AccountJob>, tracker: Arc<Mutex
         reply,
     }) = rx.recv()
     {
-        if active.fetch_add(1, std::sync::atomic::Ordering::AcqRel) >= MAX_ACTIVE_ACCOUNT_REQUESTS {
-            active.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
-            log::warn!("portal: refusing Account request: concurrency limit reached");
-            let _ = reply.send_blocking((2, HashMap::new()));
-            continue;
-        }
         let task_tracker = Arc::clone(&tracker);
-        let active_guard = ActiveGuard(Arc::clone(&active));
-        let spawn_failure_reply = reply.clone();
-        if let Err(error) = std::thread::Builder::new()
-            .name("atrium-portal-account-task".to_owned())
-            .spawn(move || {
-                let _active = active_guard;
-                let result =
-                    run_request(&task_tracker, &request_path, &app_id, parent_window, reason);
-                let _ = reply.send_blocking(result);
-            })
-        {
-            log::error!("portal: could not spawn Account task: {error}");
-            let _ = spawn_failure_reply.send_blocking((2, HashMap::new()));
+        let failure_reply = reply.clone();
+        match pool.try_spawn("atrium-portal-account-task", move || {
+            let result = run_request(&task_tracker, &request_path, &app_id, parent_window, reason);
+            let _ = reply.send_blocking(result);
+        }) {
+            Ok(()) => {}
+            Err(atrium_portal_request::worker::SpawnError::Busy) => {
+                log::warn!("portal: refusing Account request: concurrency limit reached");
+                let _ = failure_reply.send_blocking((2, HashMap::new()));
+            }
+            Err(atrium_portal_request::worker::SpawnError::Io(error)) => {
+                log::error!("portal: could not spawn Account task: {error}");
+                let _ = failure_reply.send_blocking((2, HashMap::new()));
+            }
         }
     }
 }

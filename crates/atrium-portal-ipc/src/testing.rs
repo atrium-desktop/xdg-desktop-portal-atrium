@@ -18,6 +18,7 @@ use crate::{
     AppPickResult, ConfirmPickResult, ConnectionCapabilities, Event, LOCAL_PORTAL_SCOPE,
     LeaseGrant, OutputInfo, OutputMode, PROTOCOL_VERSION, PickKind, PickResult, Point, Rect, Scale,
     SettingsSnapshot, StreamCursorMode, StreamPixelFormat, StreamTarget, VirtualOutputSpec,
+    WorkspaceSnapshot,
 };
 
 #[derive(Debug)]
@@ -91,6 +92,11 @@ pub trait Handler: Send + Sync + 'static {
         Err("output enumeration is not implemented by this test server".into())
     }
 
+    /// Live workspace/output snapshot.
+    fn workspaces(&self) -> Result<WorkspaceSnapshot, String> {
+        Ok(WorkspaceSnapshot::default())
+    }
+
     fn pick_target(&self, _connection: u64, _kind: PickKind) -> Result<PickResult, String> {
         Err("target picking is not implemented by this test server".into())
     }
@@ -103,6 +109,17 @@ pub trait Handler: Send + Sync + 'static {
         _accept_label: Option<String>,
     ) -> Result<ConfirmPickResult, String> {
         Err("confirmation is not implemented by this test server".into())
+    }
+
+    fn pick_confirm_with_remember(
+        &self,
+        connection: u64,
+        title: String,
+        body: String,
+        accept_label: Option<String>,
+        _remember_label: Option<String>,
+    ) -> Result<ConfirmPickResult, String> {
+        self.pick_confirm(connection, title, body, accept_label)
     }
 
     /// A fire-and-forget compositor command (the Notification portal's
@@ -579,6 +596,10 @@ fn serve_connection(
                 Ok(outputs) => send(&writer, &Response::Outputs { outputs }),
                 Err(message) => send_error(&writer, message),
             },
+            Request::GetWorkspaces => match handler.workspaces() {
+                Ok(snapshot) => send(&writer, &Response::Workspaces { snapshot }),
+                Err(message) => send_error(&writer, message),
+            },
             Request::CaptureOutput { region } => match handler.capture_output(region) {
                 Ok(capture) => match SealedBlob::new(&capture.png) {
                     Ok(blob) => {
@@ -608,7 +629,14 @@ fn serve_connection(
                 title,
                 body,
                 accept_label,
-            } => match handler.pick_confirm(connection, title, body, accept_label) {
+                remember_label,
+            } => match handler.pick_confirm_with_remember(
+                connection,
+                title,
+                body,
+                accept_label,
+                remember_label,
+            ) {
                 Ok(result) => send(&writer, &Response::ConfirmPicked { result }),
                 Err(message) => send_error(&writer, message),
             },

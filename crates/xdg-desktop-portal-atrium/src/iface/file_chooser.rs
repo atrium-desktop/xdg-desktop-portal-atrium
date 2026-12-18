@@ -208,38 +208,28 @@ pub(crate) fn file_chooser_worker(
     rx: &mpsc::Receiver<FileChooserJob>,
     tracker: Arc<Mutex<RequestTracker>>,
 ) {
-    struct ActiveGuard(Arc<std::sync::atomic::AtomicUsize>);
-    impl Drop for ActiveGuard {
-        fn drop(&mut self) {
-            self.0.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
-        }
-    }
-    let active = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let pool = atrium_portal_request::worker::ActivePool::new(MAX_ACTIVE_FILE_CHOOSERS);
     while let Ok(FileChooserJob::Choose {
         request_path,
         request,
         reply,
     }) = rx.recv()
     {
-        if active.fetch_add(1, std::sync::atomic::Ordering::AcqRel) >= MAX_ACTIVE_FILE_CHOOSERS {
-            active.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
-            log::warn!("portal: refusing FileChooser request: concurrency limit reached");
-            let _ = reply.send_blocking(failed());
-            continue;
-        }
         let tracker = Arc::clone(&tracker);
-        let active_guard = ActiveGuard(Arc::clone(&active));
-        let spawn_failure_reply = reply.clone();
-        if let Err(error) = std::thread::Builder::new()
-            .name("tessera-file-chooser".to_owned())
-            .spawn(move || {
-                let _active = active_guard;
-                let result = run_pick(&tracker, &request_path, request);
-                let _ = reply.send_blocking(result);
-            })
-        {
-            log::error!("portal: could not spawn FileChooser task: {error}");
-            let _ = spawn_failure_reply.send_blocking(failed());
+        let failure_reply = reply.clone();
+        match pool.try_spawn("atrium-portal-file-chooser", move || {
+            let result = run_pick(&tracker, &request_path, request);
+            let _ = reply.send_blocking(result);
+        }) {
+            Ok(()) => {}
+            Err(atrium_portal_request::worker::SpawnError::Busy) => {
+                log::warn!("portal: refusing FileChooser request: concurrency limit reached");
+                let _ = failure_reply.send_blocking(failed());
+            }
+            Err(atrium_portal_request::worker::SpawnError::Io(error)) => {
+                log::error!("portal: could not spawn FileChooser task: {error}");
+                let _ = failure_reply.send_blocking(failed());
+            }
         }
     }
 }
@@ -252,34 +242,26 @@ fn run_pick(
     if sync::lock(tracker, "file chooser tracker").was_closed(request_path) {
         return cancelled();
     }
-    if let Err(error) = request.validate() {
-        log::warn!("portal: invalid FileChooser request: {error}");
-        return failed();
-    }
 
     let app_id = request.app_id.clone();
     match invoke_chooser(tracker, request_path, &request) {
-        Ok(FileChooserResponse::Selected {
-            paths,
-            current_filter,
-            choices,
-        }) => {
+        Ok(response @ FileChooserResponse::Selected { .. }) => {
             // Request.Close wins a race with a completed child response.
             if sync::lock(tracker, "file chooser tracker").was_closed(request_path) {
                 return cancelled();
             }
-            // Validate through the borrowed form; `validate_for` needs the
-            // whole response, and reconstructing it keeps this arm free of a
-            // second discriminant that could disagree with the match above.
-            let decoded = FileChooserResponse::Selected {
-                paths: paths.clone(),
-                current_filter: current_filter.clone(),
-                choices: choices.clone(),
-            };
-            if let Err(error) = decoded.validate_for(&request) {
+            if let Err(error) = response.validate_for(&request) {
                 log::warn!("portal: invalid FileChooser response for '{app_id}': {error}");
                 return failed();
             }
+            let FileChooserResponse::Selected {
+                paths,
+                current_filter,
+                choices,
+            } = response
+            else {
+                unreachable!("matched FileChooserResponse::Selected above");
+            };
             let (count, results) = build_results(paths, current_filter, choices);
             log::info!("portal: FileChooser for '{app_id}' -> {count} uri(s)");
             (0, results)

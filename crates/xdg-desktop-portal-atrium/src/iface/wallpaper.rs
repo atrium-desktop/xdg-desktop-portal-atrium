@@ -250,13 +250,7 @@ pub(crate) fn wallpaper_worker(
     socket: PathBuf,
 ) {
     const MAX_ACTIVE_WALLPAPER_REQUESTS: usize = 32;
-    struct ActiveGuard(Arc<std::sync::atomic::AtomicUsize>);
-    impl Drop for ActiveGuard {
-        fn drop(&mut self) {
-            self.0.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
-        }
-    }
-    let active = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let pool = atrium_portal_request::worker::ActivePool::new(MAX_ACTIVE_WALLPAPER_REQUESTS);
     while let Ok(WallpaperJob::Set {
         request_path,
         app_id,
@@ -266,35 +260,30 @@ pub(crate) fn wallpaper_worker(
         reply,
     }) = rx.recv()
     {
-        if active.fetch_add(1, std::sync::atomic::Ordering::AcqRel) >= MAX_ACTIVE_WALLPAPER_REQUESTS
-        {
-            active.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
-            log::warn!("portal: refusing SetWallpaperURI request: concurrency limit reached");
-            let _ = reply.send_blocking((2, HashMap::new()));
-            continue;
-        }
         let task_tracker = Arc::clone(&tracker);
         let task_socket = socket.clone();
-        let active_guard = ActiveGuard(Arc::clone(&active));
-        let spawn_failure_reply = reply.clone();
-        if let Err(error) = std::thread::Builder::new()
-            .name("atrium-portal-wallpaper-task".to_owned())
-            .spawn(move || {
-                let _active = active_guard;
-                let result = run_set(
-                    &task_tracker,
-                    &request_path,
-                    &app_id,
-                    &task_socket,
-                    &path,
-                    show_preview,
-                    parent_window,
-                );
-                let _ = reply.send_blocking(result);
-            })
-        {
-            log::error!("portal: could not spawn wallpaper task: {error}");
-            let _ = spawn_failure_reply.send_blocking((2, HashMap::new()));
+        let failure_reply = reply.clone();
+        match pool.try_spawn("atrium-portal-wallpaper-task", move || {
+            let result = run_set(
+                &task_tracker,
+                &request_path,
+                &app_id,
+                &task_socket,
+                &path,
+                show_preview,
+                parent_window,
+            );
+            let _ = reply.send_blocking(result);
+        }) {
+            Ok(()) => {}
+            Err(atrium_portal_request::worker::SpawnError::Busy) => {
+                log::warn!("portal: refusing SetWallpaperURI request: concurrency limit reached");
+                let _ = failure_reply.send_blocking((2, HashMap::new()));
+            }
+            Err(atrium_portal_request::worker::SpawnError::Io(error)) => {
+                log::error!("portal: could not spawn wallpaper task: {error}");
+                let _ = failure_reply.send_blocking((2, HashMap::new()));
+            }
         }
     }
 }

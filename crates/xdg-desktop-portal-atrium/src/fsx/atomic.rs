@@ -17,17 +17,42 @@ use rand::RngCore;
 /// tightened to mode 0700: a portal data directory holds names and pixels from
 /// private screenshots, so the process umask must not decide its privacy.
 pub(crate) fn write_atomic(dir: &Path, name: &str, bytes: &[u8]) -> io::Result<PathBuf> {
+    write_atomic_inner(dir, name, bytes, Some(0o700), 0o600)
+}
+
+/// Create-temp-then-rename under `dir` with explicit file `mode` (e.g. `0o644`
+/// for XDG autostart entries), without tightening the parent directory's mode.
+/// Still verifies directory ownership without following a symlink on `dir` and
+/// fsyncs both file and parent directory.
+pub(crate) fn write_atomic_with_mode(
+    dir: &Path,
+    name: &str,
+    bytes: &[u8],
+    mode: u32,
+) -> io::Result<PathBuf> {
+    write_atomic_inner(dir, name, bytes, None, mode)
+}
+
+fn write_atomic_inner(
+    dir: &Path,
+    name: &str,
+    bytes: &[u8],
+    dir_mode: Option<u32>,
+    file_mode: u32,
+) -> io::Result<PathBuf> {
     std::fs::create_dir_all(dir)?;
     // Open without following the final component and validate before chmod:
     // otherwise an attacker-controlled symlink could make the portal change
     // permissions on an unrelated directory.
     let directory = open_owned_dir(dir)?;
-    directory.set_permissions(std::fs::Permissions::from_mode(0o700))?;
-    if directory.metadata()?.permissions().mode() & 0o7777 != 0o700 {
-        return Err(io::Error::new(
-            io::ErrorKind::PermissionDenied,
-            "portal data directory mode must be 0700",
-        ));
+    if let Some(required_dir_mode) = dir_mode {
+        directory.set_permissions(std::fs::Permissions::from_mode(required_dir_mode))?;
+        if directory.metadata()?.permissions().mode() & 0o7777 != required_dir_mode {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!("portal data directory mode must be {required_dir_mode:04o}"),
+            ));
+        }
     }
 
     let path = dir.join(name);
@@ -36,9 +61,12 @@ pub(crate) fn write_atomic(dir: &Path, name: &str, bytes: &[u8]) -> io::Result<P
         let mut file = std::fs::OpenOptions::new()
             .create_new(true)
             .write(true)
-            .mode(0o600)
+            .mode(file_mode)
             .open(&temp)?;
         file.write_all(bytes)?;
+        // Explicit fchmod so a strict process umask (e.g. 0077) cannot strip
+        // requested bits such as 0644 on XDG autostart entries.
+        file.set_permissions(std::fs::Permissions::from_mode(file_mode))?;
         file.sync_all()?;
         std::fs::rename(&temp, &path)?;
         // Make the directory entry durable too. Without this, a successful

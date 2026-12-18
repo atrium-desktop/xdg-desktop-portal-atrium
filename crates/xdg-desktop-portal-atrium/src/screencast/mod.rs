@@ -20,23 +20,27 @@
 //! (protocol 29 fails a connector target closed against older peers, so
 //! the option only exists where it can be honored).
 //!
-//! Persistence follows the v4 contract: with `persist_mode` 1 or 2 and the
-//! user's "remember" tick, a monitor selection yields an opaque
-//! 128-bit restore token (mode 1 on disk under
-//! `$XDG_DATA_HOME/atrium-portal`, mode 2 in memory until the caller's bus
-//! name vanishes). A later `SelectSources` presenting a valid token
-//! restores the stored selection without any UI; invalid or unservable
-//! tokens silently degrade to the normal flow. Window selections are never
-//! persisted (window ids are not stable) and report `persist_mode` 0.
+//! Persistence follows the freedesktop ScreenCast v4 contract (ADR-0328):
+//! with `persist_mode = 1` (while the application is running, in-memory) or
+//! `persist_mode = 2` (until explicitly revoked, on-disk under
+//! `$XDG_DATA_HOME/atrium-portal`) and the user's explicit opt-in in
+//! `PickConfirm`, `Monitor` and `Workspace` selections yield an opaque
+//! 128-bit restore token. `Window` selections auto-downgrade mode 2 to mode 1
+//! (in-memory only, validated by exact live `WindowId`) and are never written
+//! to disk. A later `SelectSources` presenting a valid token restores the
+//! stored selection without any UI; invalid or unservable tokens fail closed
+//! to the normal interactive Vista flow.
 //! Version 5's `mapping_id` stream property is optional and omitted
 //! because no RemoteDesktop coordinate mapping exists. Version 6's stable
 //! PipeWire `object.serial` is resolved from the registry and returned as
 //! `pipewire-serial`; Start fails rather than claim v6 without that stable
 //! identifier.
 
+mod permissions;
 mod restore;
 mod session;
 
+pub(crate) use permissions::{PERMISSIONS_PATH, ScreenCastPermissionsIface};
 pub(crate) use restore::{RestoreStore, data_dir};
 pub(crate) use session::{CastSource, SessionRegistry};
 
@@ -49,8 +53,14 @@ use zbus::wire::StructureBuilder;
 use zbus::{Array, Dict, ObjectPath, Structure, Variant};
 
 use atrium_portal_request::{PortalResponse, RequestTracker, ResponseSender, sync};
-use restore::{StoredSelection, StoredSource};
+use restore::{
+    PERSIST_MODE_APPLICATION, PERSIST_MODE_NONE, PERSIST_MODE_REVOKABLE, StoredSelection,
+    StoredSource,
+};
 use session::SessionIface;
+
+/// Minimum compositor protocol supporting offscreen workspace streaming.
+const WORKSPACE_PROTOCOL: u32 = 45;
 
 const SESSION_IFACE: &str = "org.freedesktop.impl.portal.Session";
 
@@ -459,13 +469,7 @@ pub(crate) fn cast_worker(
     socket: PathBuf,
 ) {
     const MAX_ACTIVE_CAST_REQUESTS: usize = 32;
-    struct ActiveGuard(Arc<std::sync::atomic::AtomicUsize>);
-    impl Drop for ActiveGuard {
-        fn drop(&mut self) {
-            self.0.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
-        }
-    }
-    let active = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let pool = atrium_portal_request::worker::ActivePool::new(MAX_ACTIVE_CAST_REQUESTS);
     let closing: Arc<Mutex<std::collections::HashSet<String>>> = Arc::default();
     while let Ok(job) = rx.recv() {
         match job {
@@ -480,46 +484,40 @@ pub(crate) fn cast_worker(
                 sender,
                 reply,
             } => {
-                if active.fetch_add(1, std::sync::atomic::Ordering::AcqRel)
-                    >= MAX_ACTIVE_CAST_REQUESTS
-                {
-                    active.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
-                    let _ = reply.send_blocking((2, HashMap::new()));
-                    continue;
-                }
                 let task_tracker = Arc::clone(&tracker);
                 let task_sessions = Arc::clone(&sessions);
                 let task_store = Arc::clone(&restore_store);
                 let task_socket = socket.clone();
-                let active_guard = ActiveGuard(Arc::clone(&active));
-                let spawn_failure_reply = reply.clone();
-                if let Err(error) = std::thread::Builder::new()
-                    .name("atrium-portal-select-sources".to_owned())
-                    .spawn(move || {
-                        let _active = active_guard;
-                        let mut picker = crate::ipc::PortalCapture::new(task_socket);
-                        let code = select_sources(
-                            &task_tracker,
-                            &task_sessions,
-                            &task_store,
-                            &mut picker,
-                            &request_path,
-                            &session_path,
-                            &app_id,
-                            SelectOptions {
-                                source_types,
-                                cursor_mode,
-                                persist_mode,
-                                restore_token,
-                            },
-                            sender.as_deref(),
-                        );
-                        log::debug!("portal: SelectSources for '{app_id}' → response {code}");
-                        let _ = reply.send_blocking((code, HashMap::new()));
-                    })
-                {
-                    log::error!("portal: could not spawn SelectSources task: {error}");
-                    let _ = spawn_failure_reply.send_blocking((2, HashMap::new()));
+                let failure_reply = reply.clone();
+                match pool.try_spawn("atrium-portal-select-sources", move || {
+                    let mut picker = crate::ipc::PortalCapture::new(task_socket);
+                    let code = select_sources(
+                        &task_tracker,
+                        &task_sessions,
+                        &task_store,
+                        &mut picker,
+                        &request_path,
+                        &session_path,
+                        &app_id,
+                        SelectOptions {
+                            source_types,
+                            cursor_mode,
+                            persist_mode,
+                            restore_token,
+                        },
+                        sender.as_deref(),
+                    );
+                    log::debug!("portal: SelectSources for '{app_id}' → response {code}");
+                    let _ = reply.send_blocking((code, HashMap::new()));
+                }) {
+                    Ok(()) => {}
+                    Err(atrium_portal_request::worker::SpawnError::Busy) => {
+                        let _ = failure_reply.send_blocking((2, HashMap::new()));
+                    }
+                    Err(atrium_portal_request::worker::SpawnError::Io(error)) => {
+                        log::error!("portal: could not spawn SelectSources task: {error}");
+                        let _ = failure_reply.send_blocking((2, HashMap::new()));
+                    }
                 }
             }
             CastJob::Start {
@@ -528,38 +526,32 @@ pub(crate) fn cast_worker(
                 app_id,
                 reply,
             } => {
-                if active.fetch_add(1, std::sync::atomic::Ordering::AcqRel)
-                    >= MAX_ACTIVE_CAST_REQUESTS
-                {
-                    active.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
-                    let _ = reply.send_blocking((2, HashMap::new()));
-                    continue;
-                }
                 let task_tracker = Arc::clone(&tracker);
                 let task_sessions = Arc::clone(&sessions);
                 let task_jobs = jobs.clone();
                 let task_socket = socket.clone();
-                let active_guard = ActiveGuard(Arc::clone(&active));
-                let spawn_failure_reply = reply.clone();
-                if let Err(error) = std::thread::Builder::new()
-                    .name("atrium-portal-start-cast".to_owned())
-                    .spawn(move || {
-                        let _active = active_guard;
-                        let response = start_cast(
-                            &task_tracker,
-                            &task_sessions,
-                            &task_jobs,
-                            &task_socket,
-                            &request_path,
-                            &session_path,
-                            &app_id,
-                        );
-                        log::debug!("portal: Start for '{app_id}' → response {}", response.0);
-                        let _ = reply.send_blocking(response);
-                    })
-                {
-                    log::error!("portal: could not spawn Start task: {error}");
-                    let _ = spawn_failure_reply.send_blocking((2, HashMap::new()));
+                let failure_reply = reply.clone();
+                match pool.try_spawn("atrium-portal-start-cast", move || {
+                    let response = start_cast(
+                        &task_tracker,
+                        &task_sessions,
+                        &task_jobs,
+                        &task_socket,
+                        &request_path,
+                        &session_path,
+                        &app_id,
+                    );
+                    log::debug!("portal: Start for '{app_id}' → response {}", response.0);
+                    let _ = reply.send_blocking(response);
+                }) {
+                    Ok(()) => {}
+                    Err(atrium_portal_request::worker::SpawnError::Busy) => {
+                        let _ = failure_reply.send_blocking((2, HashMap::new()));
+                    }
+                    Err(atrium_portal_request::worker::SpawnError::Io(error)) => {
+                        log::error!("portal: could not spawn Start task: {error}");
+                        let _ = failure_reply.send_blocking((2, HashMap::new()));
+                    }
                 }
             }
             CastJob::CloseSession { session_path } | CastJob::SessionEnded { session_path } => {
@@ -600,23 +592,24 @@ fn select_sources(
 
     // A valid restore token skips every dialog: the stored selection is
     // restored as-is and the token stays valid. Anything else — an unknown,
-    // mismatched, or unservable token — silently degrades to the normal
-    // interactive flow, as the contract permits.
-    if options.persist_mode > 0
+    // mismatched, or unservable token — fails closed to the normal
+    // interactive Vista flow, as the contract permits.
+    if options.persist_mode > PERSIST_MODE_NONE
         && let Some(token) = options.restore_token.as_deref()
     {
         let outputs = enumerate_outputs(picker, protocol);
-        let servable = |source: &StoredSource| servable_source(source, protocol, &outputs);
+        let workspaces = fetch_workspaces(picker);
+        let servable = |source: &StoredSource| {
+            servable_source(source, protocol, &outputs, workspaces.as_ref())
+        };
         let restored = sync::lock(store, "screencast restore store")
             .validate(token, app_id, sender, &servable);
-        sync::lock(store, "screencast restore store").prune(&servable);
-        if let Some((mode, selection)) = restored {
-            let source = match &selection.source {
-                StoredSource::Desktop => CastSource::Monitor { output: None },
-                StoredSource::Output { connector } => CastSource::Monitor {
-                    output: Some(connector.clone()),
-                },
-            };
+        if workspaces.is_some() {
+            sync::lock(store, "screencast restore store").prune(&servable);
+        }
+        if let Some((mode, selection)) = restored
+            && let Some(source) = resolve_stored_source(&selection.source, workspaces.as_ref())
+        {
             log::info!("portal: SelectSources for '{app_id}' restored a persisted selection");
             return mark_selected(
                 tracker,
@@ -635,56 +628,68 @@ fn select_sources(
     // Interactive selection is compositor chrome (ADR-0026): there is no
     // separate chooser process to offer a list to. A virtual-extend request
     // needs no picking (the connector is created later), a window-capable
-    // request asks the compositor for a window or an output, and everything
-    // else asks for an output when there is more than one.
-    let (source, remember) = if options.source_types == SOURCE_TYPE_VIRTUAL {
-        (CastSource::Virtual { connector: None }, false)
-    } else {
-        let source = if options.source_types & SOURCE_TYPE_WINDOW != 0
-            && protocol >= PER_SOURCE_PROTOCOL
-        {
-            match pick_window_or_output(picker) {
-                Ok(source) => {
-                    if let CastSource::Monitor { .. } = &source
-                        && options.source_types & SOURCE_TYPE_MONITOR == 0
-                    {
-                        log::warn!(
-                            "portal: client did not accept monitor sources but desktop was picked"
-                        );
-                        return 1;
-                    }
-                    source
+    // request asks the compositor for a window, workspace, or output, and
+    // everything else asks for an output when there is more than one.
+    let source = if options.source_types == SOURCE_TYPE_VIRTUAL {
+        CastSource::Virtual { connector: None }
+    } else if options.source_types & SOURCE_TYPE_WINDOW != 0 && protocol >= PER_SOURCE_PROTOCOL {
+        match pick_window_or_output(picker) {
+            Ok(source) => {
+                if matches!(
+                    &source,
+                    CastSource::Monitor { .. } | CastSource::Workspace { .. }
+                ) && options.source_types & SOURCE_TYPE_MONITOR == 0
+                {
+                    log::warn!(
+                        "portal: client did not accept monitor sources but desktop/workspace was picked"
+                    );
+                    return 1;
                 }
-                Err(code) => return code,
+                source
+            }
+            Err(code) => return code,
+        }
+    } else {
+        let outputs = enumerate_outputs(picker, protocol);
+        if outputs.len() > 1 && protocol >= PER_SOURCE_PROTOCOL {
+            match picker.pick(atrium_portal_ipc::PickKind::Output) {
+                Ok(atrium_portal_ipc::PickResult::Output { connector }) => {
+                    CastSource::Monitor { output: connector }
+                }
+                Ok(atrium_portal_ipc::PickResult::Cancelled) => return 1,
+                Ok(other) => {
+                    log::warn!(
+                        "portal: output target pick answered an unexpected result: {other:?}"
+                    );
+                    return 2;
+                }
+                Err(error) => {
+                    log::warn!("portal: output target pick failed: {error}");
+                    return 2;
+                }
             }
         } else {
-            let outputs = enumerate_outputs(picker, protocol);
-            if outputs.len() > 1 && protocol >= PER_SOURCE_PROTOCOL {
-                match picker.pick(atrium_portal_ipc::PickKind::Output) {
-                    Ok(atrium_portal_ipc::PickResult::Output { connector }) => {
-                        CastSource::Monitor { output: connector }
-                    }
-                    Ok(atrium_portal_ipc::PickResult::Cancelled) => return 1,
-                    Ok(other) => {
-                        log::warn!(
-                            "portal: output target pick answered an unexpected result: {other:?}"
-                        );
-                        return 2;
-                    }
-                    Err(error) => {
-                        log::warn!("portal: output target pick failed: {error}");
-                        return 2;
-                    }
-                }
-            } else {
-                CastSource::Monitor { output: None }
-            }
-        };
-        (source, options.persist_mode > 0)
+            CastSource::Monitor { output: None }
+        }
     };
     if sync::lock(tracker, "screencast tracker").was_closed(request_path) {
         return 1;
     }
+
+    // Tiered persistence cap by target semantic stability (ADR-0328):
+    // Virtual is never persisted; Window auto-downgrades to in-memory
+    // application lifetime (mode 1); Monitor and Workspace may persist up to
+    // the requested mode (1 or 2).
+    let effective_persist_mode = match &source {
+        CastSource::Virtual { .. } => PERSIST_MODE_NONE,
+        CastSource::Window { .. } => options.persist_mode.min(PERSIST_MODE_APPLICATION),
+        CastSource::Monitor { .. } | CastSource::Workspace { .. } => options.persist_mode,
+    };
+    let remember_label = match effective_persist_mode {
+        PERSIST_MODE_REVOKABLE => Some("Remember this choice until revoked".to_string()),
+        PERSIST_MODE_APPLICATION => Some("Remember while this app is running".to_string()),
+        _ => None,
+    };
 
     // Explicit compositor consent naming the concrete target.
     let body = match &source {
@@ -698,45 +703,53 @@ fn select_sources(
             output: Some(connector),
         } => format!("Allow {app_id} to record output {connector}?"),
         CastSource::Window { .. } => format!("Allow {app_id} to record the selected window?"),
+        CastSource::Workspace { .. } => {
+            format!("Allow {app_id} to record the selected workspace?")
+        }
     };
-    match picker.pick_confirm(
+    let user_remember = match picker.pick_confirm_with_remember(
         "Share Your Screen".to_string(),
         body,
         Some("Share".to_string()),
+        remember_label,
     ) {
-        Ok(atrium_portal_ipc::ConfirmPickResult::Confirmed) => {}
+        Ok(atrium_portal_ipc::ConfirmPickResult::Confirmed) => false,
+        Ok(atrium_portal_ipc::ConfirmPickResult::ConfirmedAndRemember) => true,
         Ok(atrium_portal_ipc::ConfirmPickResult::Cancelled) => return 1,
         Err(error) => {
             log::warn!("portal: screen sharing confirmation failed: {error}");
             return 2;
         }
-    }
+    };
     if sync::lock(tracker, "screencast tracker").was_closed(request_path) {
         return 1;
     }
 
-    // Persistence: only monitor selections are restorable (a window id is
-    // not stable), so a remembered window selection never yields a token
-    // and Start reports the reduction to persist_mode 0.
-    let grant = if remember && options.persist_mode > 0 {
-        match &source {
-            CastSource::Monitor { output } => {
-                let stored = StoredSelection {
-                    app_id: app_id.to_string(),
-                    source: match output {
-                        None => StoredSource::Desktop,
-                        Some(connector) => StoredSource::Output {
-                            connector: connector.clone(),
-                        },
-                    },
-                    cursor_mode: options.cursor_mode,
-                };
-                sync::lock(store, "screencast restore store")
-                    .issue(options.persist_mode, sender.unwrap_or(""), stored)
-                    .map(|token| (options.persist_mode, token))
-            }
-            CastSource::Window { .. } | CastSource::Virtual { .. } => None,
-        }
+    // Persistence requires explicit user opt-in (`[INV-PERSIST-03]`).
+    let grant = if user_remember && effective_persist_mode > PERSIST_MODE_NONE {
+        let stored_source = match &source {
+            CastSource::Monitor { output } => Some(match output {
+                None => StoredSource::Desktop,
+                Some(connector) => StoredSource::Output {
+                    connector: connector.clone(),
+                },
+            }),
+            CastSource::Workspace { workspace } => fetch_workspaces(picker)
+                .as_ref()
+                .and_then(|snapshot| snapshot_workspace_locator(snapshot, *workspace)),
+            CastSource::Window { window } => Some(StoredSource::Window { window: window.0 }),
+            CastSource::Virtual { .. } => None,
+        };
+        stored_source.and_then(|stored_source| {
+            let stored = StoredSelection {
+                app_id: app_id.to_string(),
+                source: stored_source,
+                cursor_mode: options.cursor_mode,
+            };
+            sync::lock(store, "screencast restore store")
+                .issue(effective_persist_mode, sender.unwrap_or(""), stored)
+                .map(|token| (effective_persist_mode, token))
+        })
     } else {
         None
     };
@@ -802,18 +815,124 @@ fn enumerate_outputs(
     })
 }
 
+/// Fetch the compositor's live workspace snapshot; any failure returns `None`
+/// so callers fail closed without pruning persisted workspace tokens.
+fn fetch_workspaces(
+    picker: &mut crate::ipc::PortalCapture,
+) -> Option<atrium_portal_ipc::WorkspaceSnapshot> {
+    picker
+        .workspaces()
+        .map_err(|error| {
+            log::info!("portal: workspace snapshot unavailable: {error}");
+            error
+        })
+        .ok()
+}
+
+/// Locate a live workspace in `snapshot` by `(connector, label | index)`.
+fn resolve_workspace(
+    snapshot: &atrium_portal_ipc::WorkspaceSnapshot,
+    connector: &str,
+    label: Option<&str>,
+    index: usize,
+) -> Option<atrium_portal_ipc::WorkspaceId> {
+    let output = snapshot
+        .outputs
+        .iter()
+        .find(|output| output.connector == connector)?;
+    if let Some(label) = label {
+        output
+            .workspaces
+            .iter()
+            .find(|ws| ws.label.as_deref() == Some(label))
+            .map(|ws| ws.id)
+    } else {
+        output.workspaces.get(index).map(|ws| ws.id)
+    }
+}
+
+/// Build a stable [`StoredSource::Workspace`] locator from a live `WorkspaceId`.
+fn snapshot_workspace_locator(
+    snapshot: &atrium_portal_ipc::WorkspaceSnapshot,
+    workspace: atrium_portal_ipc::WorkspaceId,
+) -> Option<StoredSource> {
+    for output in &snapshot.outputs {
+        if let Some((index, entry)) = output
+            .workspaces
+            .iter()
+            .enumerate()
+            .find(|(_, ws)| ws.id == workspace)
+        {
+            return Some(StoredSource::Workspace {
+                connector: output.connector.clone(),
+                label: entry.label.clone(),
+                index,
+            });
+        }
+    }
+    None
+}
+
+/// Resolve a validated [`StoredSource`] back into a live [`CastSource`].
+fn resolve_stored_source(
+    source: &StoredSource,
+    workspaces: Option<&atrium_portal_ipc::WorkspaceSnapshot>,
+) -> Option<CastSource> {
+    match source {
+        StoredSource::Desktop => Some(CastSource::Monitor { output: None }),
+        StoredSource::Output { connector } => Some(CastSource::Monitor {
+            output: Some(connector.clone()),
+        }),
+        StoredSource::Workspace {
+            connector,
+            label,
+            index,
+        } => {
+            let id = resolve_workspace(workspaces?, connector, label.as_deref(), *index)?;
+            Some(CastSource::Workspace { workspace: id })
+        }
+        StoredSource::Window { window } => Some(CastSource::Window {
+            window: atrium_portal_ipc::WindowId(*window),
+        }),
+    }
+}
+
 /// Whether a stored selection can still be captured: the whole desktop
-/// always; a connector only against protocol 29 with the connector present.
+/// always; a connector only against protocol 29 with the connector present;
+/// a workspace against protocol 45 with the matching workspace present; a
+/// window against protocol 29 with that exact live `WindowId` still open.
 fn servable_source(
     source: &StoredSource,
     protocol: u32,
     outputs: &[atrium_portal_ipc::OutputInfo],
+    workspaces: Option<&atrium_portal_ipc::WorkspaceSnapshot>,
 ) -> bool {
     match source {
         StoredSource::Desktop => true,
         StoredSource::Output { connector } => {
             protocol >= PER_SOURCE_PROTOCOL
                 && outputs.iter().any(|output| &output.connector == connector)
+        }
+        StoredSource::Workspace {
+            connector,
+            label,
+            index,
+        } => {
+            protocol >= WORKSPACE_PROTOCOL
+                && workspaces.is_some_and(|snapshot| {
+                    resolve_workspace(snapshot, connector, label.as_deref(), *index).is_some()
+                })
+        }
+        StoredSource::Window { window } => {
+            protocol >= PER_SOURCE_PROTOCOL
+                && workspaces.is_some_and(|snapshot| {
+                    snapshot.outputs.iter().any(|output| {
+                        output
+                            .workspaces
+                            .iter()
+                            .any(|ws| ws.toplevels.iter().any(|id| id.0 == *window))
+                    })
+                })
         }
     }
 }
@@ -822,6 +941,9 @@ fn servable_source(
 fn pick_window_or_output(picker: &mut crate::ipc::PortalCapture) -> Result<CastSource, u32> {
     match picker.pick(atrium_portal_ipc::PickKind::Window) {
         Ok(atrium_portal_ipc::PickResult::Window { id }) => Ok(CastSource::Window { window: id }),
+        Ok(atrium_portal_ipc::PickResult::Workspace { id }) => {
+            Ok(CastSource::Workspace { workspace: id })
+        }
         Ok(atrium_portal_ipc::PickResult::Output { connector }) => {
             Ok(CastSource::Monitor { output: connector })
         }
@@ -941,7 +1063,7 @@ fn start_cast(
                 selection.source
             );
             let source_type = match &selection.source {
-                CastSource::Monitor { .. } => SOURCE_TYPE_MONITOR,
+                CastSource::Monitor { .. } | CastSource::Workspace { .. } => SOURCE_TYPE_MONITOR,
                 CastSource::Window { .. } => SOURCE_TYPE_WINDOW,
                 CastSource::Virtual { .. } => SOURCE_TYPE_VIRTUAL,
             };

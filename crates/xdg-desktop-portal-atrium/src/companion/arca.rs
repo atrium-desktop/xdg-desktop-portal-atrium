@@ -137,7 +137,11 @@ fn invoke_executable(
     // Take the pipes out of `child` before any early return: each of the
     // three drainers (stdin writer, stdout reader, stderr tail) must be
     // joined on every path, or a pipe end outlives the request.
-    let stderr_tail = spawn_stderr_tail(child.stderr.take().expect("stderr was piped above"));
+    let Some(stderr) = child.stderr.take() else {
+        terminate(&mut child);
+        return Err(InvokeError::Failed("arca stderr was not piped".to_owned()));
+    };
+    let stderr_tail = spawn_stderr_tail(stderr);
     let Some(mut stdin) = child.stdin.take() else {
         terminate(&mut child);
         let _ = join_within(stderr_tail, Instant::now() + DRAIN_GRACE);

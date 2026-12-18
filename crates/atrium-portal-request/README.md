@@ -5,7 +5,9 @@ The `org.freedesktop.impl.portal.Request` lifecycle for the atrium portal.
 Every portal backend method receives a `handle` object path from the frontend.
 The method registers an object at exactly that path for the duration of the
 call, removes it before replying, and answers cancellation (`Request.Close`)
-with response code 1. This crate is that lifecycle and nothing else.
+with response code 1. This crate owns that request lifecycle together with the
+shared admission, driver, and worker-supervision primitives every interface
+builds on.
 
 ## Contents
 
@@ -14,7 +16,11 @@ with response code 1. This crate is that lifecycle and nothing else.
 | `RequestTracker` | Which request paths are active and which the user closed |
 | `register` / `finish` | Export and withdraw the request object |
 | `dispatch` | Register, hand one job to a worker, await its reply, finish |
+| `caller` (`CallerGuard`) | Frontend-only D-Bus sender admission (`org.freedesktop.portal.Desktop`) |
+| `driver` (`Driver`, `block_on`) | Dedicated zbus 6 connection driver thread (ADR-0029) |
+| `worker` (`Supervisor`, `ActivePool`) | Bounded supervised job queues and concurrent task pools (ADR-0028) |
 | `sync` | Poison-tolerant locking for the bookkeeping above |
+| `die_with_parent` | Linux `PR_SET_PDEATHSIG` helper for test subprocess hygiene |
 
 ## The lock policy is part of the contract
 

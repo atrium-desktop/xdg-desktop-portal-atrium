@@ -410,6 +410,11 @@ fn watch_connection(
     }
 }
 
+/// Read-only public desktop preferences (`color-scheme`, `accent-color`,
+/// `contrast`). Deliberately exempt from `CallerGuard` frontend-only
+/// admission: these values are non-sensitive appearance settings with no side
+/// effects, and the backend answers direct queries consistently with
+/// `LockdownIface`.
 #[zbus::interface(name = "org.freedesktop.impl.portal.Settings")]
 impl SettingsIface {
     /// `v Read(s namespace, s key)`.

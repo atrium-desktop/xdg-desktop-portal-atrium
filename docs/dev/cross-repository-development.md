@@ -10,11 +10,13 @@ Two further sibling repositories integrate at runtime as well
 
 - **sigil** — the `org.freedesktop.secrets` provider. The Secret portal
   projects onto its Unix socket (`$XDG_RUNTIME_DIR/sigil/native.sock`,
-  u32 big-endian length prefix + JSON, externally tagged enums) through the
-  Portal-owned blocking client in `atrium-portal-secret/src/native.rs`. No
-  sigil crate is imported; tests use literal wire fixtures and a
-  Portal-owned fake server. The vault, `pam_sigil`, and the logind lock
-  listener live in the sigil repository.
+  `sigil-wire-v2` 8-byte binary framing with `b"SIGL"` magic, version 2,
+  compact TLV payload ≤ 4096 B;
+  [ADR-0023](../adr/0023-sigil-wire-v2-binary-protocol-and-zero-allocation-hardening.md))
+  through the Portal-owned blocking client in
+  `atrium-portal-secret/src/native.rs`. No sigil crate is imported; tests use
+  literal wire fixtures and a Portal-owned fake server. The vault,
+  `pam_sigil`, and the logind lock listener live in the sigil repository.
 - **arca** — the FileChooser prompt binary. The portal locates `arca`
   beside the backend or under the standard `bin` directories and invokes
   `arca --chooser-prompt`; this is a runtime binary contract, not a source
@@ -26,8 +28,8 @@ Two further sibling repositories integrate at runtime as well
 | Concern | Portal ownership | Tessera ownership |
 |---------|------------------|-----------------|
 | Public portal ABI | D-Bus adapters, request lifecycle, result encoding | None |
-| Portal UI | FileChooser, Account confirmation, Secret password input | Window parenting through standard Wayland protocols |
-| Runtime wire client | Protocol-29 projection and sealed-memfd receiver | Protocol server and authorization |
+| Interactive UI | None (100% headless; delegates FileChooser to Arca, consent/app/source picking to Tessera chrome, and vault unlock to sigil) | Compositor chrome (`PickConfirm`, `PickApp`, `PickTarget`, notifications) |
+| Runtime wire client | Protocol-46 projection (negotiates down to 24) and sealed-memfd receiver | Protocol server and authorization |
 | Compositor resources | Validation, persistence, PipeWire publication | Settings, pixels, target selection, capture consent, frame streams |
 | Source dependencies | Portal workspace crates and registry packages | No Portal build dependency |
 
@@ -44,7 +46,7 @@ Run the canonical dependency graph in every worktree:
 
 ```bash
 cargo check --locked --workspace
-cargo test --locked --workspace
+cargo nextest run --locked --workspace
 ```
 
 `Cargo.lock` is committed and authoritative. A linked Git worktree may still
@@ -58,8 +60,8 @@ protocol-24 requests, responses, events, blob framing, scope behavior, and
 authorization remain compatible. Validate the Portal independently:
 
 ```bash
-cargo test --locked -p atrium-portal-ipc --features test-server
-cargo test --locked -p xdg-desktop-portal-atrium --test media
+cargo nextest run --locked -p atrium-portal-ipc --features test-server
+cargo nextest run --locked -p xdg-desktop-portal-atrium --test media
 ```
 
 The tests use literal wire fixtures and a minimal server owned by this
@@ -109,7 +111,7 @@ Run the complete Portal graph from a clean checkout:
 
 ```bash
 cargo check --locked --workspace
-cargo test --locked --workspace
+cargo nextest run --locked --workspace
 cargo build --locked --release --workspace
 cargo tree --workspace
 ```

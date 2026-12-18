@@ -16,8 +16,9 @@ atrium-portal-ipc = { workspace = true }
 atrium-arca-contract = { workspace = true }
 atrium-portal-request = { workspace = true }
 atrium-portal-secret = { workspace = true }
-# Session D-Bus bridge: pure-Rust zbus with the blocking API so the service
-# stays on a plain `std::thread` model without an async runtime.
+# Session D-Bus bridge: pure-Rust zbus 6 driven from dedicated driver threads
+# via `zbus::block_on` (ADR-0029), keeping the daemon on a plain `std::thread`
+# worker model without a shared async runtime.
 zbus = { workspace = true }
 async-channel = { workspace = true }
 futures-util = { workspace = true }
@@ -35,12 +36,10 @@ libc = { workspace = true }
 [dev-dependencies]
 # The PipeWire E2E consumer links the system binding directly; production
 # code reaches it only through atrium-portal-cast.
-pipewire = { version = "0.10", features = ["v0_3_34"] }
+pipewire = { workspace = true }
 # Independent wire-format fixtures keep the assembled daemon tests from
 # trusting the secret implementation under test.
 atrium-portal-ipc = { workspace = true, features = ["test-server"] }
-serde.workspace = true
-serde_json.workspace = true
 tempfile.workspace = true
 
 [lints]

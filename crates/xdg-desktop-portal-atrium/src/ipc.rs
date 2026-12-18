@@ -13,7 +13,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use atrium_portal_ipc::{Client, ConnectionCapabilities, LOCAL_PORTAL_SCOPE};
+use atrium_portal_ipc::Client;
 
 /// Lease TTL requested at handshake and renewal; matches the reference
 /// client's default (`LeaseRequest::default`).
@@ -66,23 +66,7 @@ pub(crate) fn remember_protocol_version(version: u32) {
 /// Refuse a handshake that did not grant both scoped control and a renewable
 /// lease instead of waiting for the first sensitive operation to fail.
 pub(crate) fn connect_compositor(socket: &Path, timeout: Duration) -> io::Result<Client> {
-    let requested = ConnectionCapabilities {
-        query: true,
-        control: true,
-        input: false,
-        session: false,
-        interaction_domain: false,
-    };
-    let client =
-        Client::connect_scoped_with_timeout(socket, requested, LOCAL_PORTAL_SCOPE, timeout)?;
-    if !client.caps().control || !client.lease().is_some_and(|lease| lease.renewable) {
-        return Err(io::Error::new(
-            io::ErrorKind::PermissionDenied,
-            "Tessera did not grant the Portal scope a renewable control lease",
-        ));
-    }
-    client.set_io_timeout(Some(timeout))?;
-    Ok(client)
+    Client::connect_portal_scoped_with_timeout(socket, timeout)
 }
 
 /// A lazily connected, lease-renewing `CaptureOutput` client. One instance
@@ -127,10 +111,14 @@ impl PortalCapture {
             }
         }
         if self.client.is_none() {
-            self.client = Some(self.connect()?);
+            let connected = self.connect()?;
             self.renewed_at = Instant::now();
+            return Ok(self.client.insert(connected));
         }
-        Ok(self.client.as_mut().expect("connected above"))
+        match self.client.as_mut() {
+            Some(client) => Ok(client),
+            None => unreachable!("client is Some when is_none() was false"),
+        }
     }
 
     /// Capture the focused output as PNG bytes. One automatic reconnect +
@@ -170,6 +158,19 @@ impl PortalCapture {
                 log::info!("portal: output enumeration failed ({first}); reconnecting IPC");
                 self.client = None;
                 self.client()?.enumerate_outputs()
+            }
+        }
+    }
+
+    /// Fetch the compositor's live workspace/output snapshot, with one
+    /// reconnect + retry on transient failure.
+    pub(crate) fn workspaces(&mut self) -> io::Result<atrium_portal_ipc::WorkspaceSnapshot> {
+        match self.client()?.workspaces() {
+            Ok(snapshot) => Ok(snapshot),
+            Err(first) => {
+                log::info!("portal: workspace query failed ({first}); reconnecting IPC");
+                self.client = None;
+                self.client()?.workspaces()
             }
         }
     }
@@ -214,9 +215,21 @@ impl PortalCapture {
         body: String,
         accept_label: Option<String>,
     ) -> io::Result<atrium_portal_ipc::ConfirmPickResult> {
+        self.pick_confirm_with_remember(title, body, accept_label, None)
+    }
+
+    /// Ask the user a yes/no consent question with an optional explicit
+    /// "remember this choice" opt-in checkbox (protocol 46, ADR-0328).
+    pub(crate) fn pick_confirm_with_remember(
+        &mut self,
+        title: String,
+        body: String,
+        accept_label: Option<String>,
+        remember_label: Option<String>,
+    ) -> io::Result<atrium_portal_ipc::ConfirmPickResult> {
         let client = self.client()?;
         client.set_io_timeout(Some(INTERACTION_TIMEOUT))?;
-        client.pick_confirm(title, body, accept_label)
+        client.pick_confirm_with_remember(title, body, accept_label, remember_label)
     }
 }
 
@@ -308,7 +321,8 @@ pub(crate) fn request_consent(
         body.to_owned(),
         accept_label.map(str::to_owned),
     )? {
-        atrium_portal_ipc::ConfirmPickResult::Confirmed => Ok(Consent::Granted),
+        atrium_portal_ipc::ConfirmPickResult::Confirmed
+        | atrium_portal_ipc::ConfirmPickResult::ConfirmedAndRemember => Ok(Consent::Granted),
         atrium_portal_ipc::ConfirmPickResult::Cancelled => Ok(Consent::Cancelled),
     }
 }
@@ -317,6 +331,30 @@ pub(crate) fn request_consent(
 /// (ADR-0026: the AppChooser portal's compositor side). `choices` are desktop
 /// file ids; `subject` is a human-readable context line. Same
 /// per-call connection and no-retry discipline as [`request_consent`].
+/// Upper bound on candidate desktop ids offered to the compositor's `PickApp`
+/// chrome.
+pub(crate) const MAX_APP_CHOICE_CANDIDATES: usize = 64;
+
+/// Validate a candidate desktop-id list before sending it to `PickApp`.
+pub(crate) fn validate_app_choice_ids<S: AsRef<str>>(choices: &[S]) -> Result<(), String> {
+    if choices.is_empty() || choices.len() > MAX_APP_CHOICE_CANDIDATES {
+        return Err(format!(
+            "app chooser needs 1..={MAX_APP_CHOICE_CANDIDATES} candidates"
+        ));
+    }
+    let mut seen = std::collections::BTreeSet::new();
+    for choice in choices {
+        let id = choice.as_ref();
+        if id.is_empty() || id.contains('\0') {
+            return Err("app ids must be non-empty and NUL-free".into());
+        }
+        if !seen.insert(id) {
+            return Err(format!("duplicate app candidate {id:?}"));
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn request_app_choice(
     socket: &Path,
     choices: Vec<String>,

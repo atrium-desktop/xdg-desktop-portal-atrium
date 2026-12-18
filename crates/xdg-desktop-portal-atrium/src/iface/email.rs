@@ -140,11 +140,20 @@ fn hand_to_reaper(child: Child) -> Result<(), String> {
     let sender = REAPER.get_or_init(|| {
         let (sender, receiver) = std::sync::mpsc::channel::<Child>();
         match std::thread::Builder::new()
-            .name("tessera-mailer-reaper".to_owned())
+            .name("atrium-portal-mailer-reaper".to_owned())
             .spawn(move || {
                 let mut children = Vec::new();
                 loop {
-                    match receiver.recv_timeout(Duration::from_millis(50)) {
+                    // When no mailers are running, block on the channel so the
+                    // reaper consumes zero CPU while idle.
+                    let received = if children.is_empty() {
+                        receiver
+                            .recv()
+                            .map_err(|_| std::sync::mpsc::RecvTimeoutError::Disconnected)
+                    } else {
+                        receiver.recv_timeout(Duration::from_millis(50))
+                    };
+                    match received {
                         Ok(child) => children.push(child),
                         Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
                         Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {

@@ -4,7 +4,7 @@
 [xdg-desktop-portal](https://flatpak.github.io/xdg-desktop-portal/)
 backend for the Tessera desktop. It translates freedesktop portal D-Bus
 requests into Portal-owned services and, only for compositor resources, a
-narrow projection of Tessera IPC (protocol 32, negotiating down to 24). It
+narrow projection of Tessera IPC (protocol 46, negotiating down to 24). It
 publishes ScreenCast streams through PipeWire, routes the per-application
 Secret portal to the sigil secret service, and delegates every interactive
 prompt to the component that owns it: Arca renders the file chooser and the
@@ -20,8 +20,8 @@ member exists for an isolation boundary or an independent consumer:
   wallpaper, and notification wire contract without depending on Tessera
   source crates.
 - `atrium-portal-cast` owns the PipeWire producer stream. It is the
-  repository's only native-library and `unsafe` boundary, so interface work
-  and unit tests do not require the system binding.
+  repository's only native-library boundary, so interface work and unit tests
+  do not require the system binding.
 - `atrium-portal-apps` resolves freedesktop desktop entries, MIME
   associations, and `Exec` launches.
 - `atrium-portal-request` owns the portal `Request` lifecycle.
@@ -34,11 +34,13 @@ member exists for an isolation boundary or an independent consumer:
 ## Compatibility
 
 Portal and Tessera releases have independent version sequences. The current
-workspace speaks Tessera IPC protocol 32 and negotiates down to 24. The
+workspace speaks Tessera IPC protocol 46 and negotiates down to 24. The
 protocol-24 wire schema is verified against Tessera `v0.0.11` and `v0.0.12`;
 Tessera `v0.0.15` provides protocol 25, `v0.0.16`–`v0.0.21` speak protocol 29,
-and a protocol-32 compositor negotiates down to whatever surface it supports.
-Wallpaper uses the
+protocol 32 adds session-scoped virtual outputs and in-place stream
+renegotiation, and protocol 46 adds workspace enumeration/streaming and
+consent remember-choice opt-in. A newer portal negotiates down to whatever
+surface the compositor supports. Wallpaper uses the
 compositor's long-standing `SetWallpaper` op, available in every
 supported release. This is a runtime compatibility contract, not a source
 dependency; see the
@@ -86,7 +88,7 @@ Build and test this repository without a Tessera checkout:
 
 ```bash
 cargo check --locked --workspace
-cargo test --locked --workspace
+cargo nextest run --locked --workspace
 ```
 
 When a compositor wire change is required, update the narrow

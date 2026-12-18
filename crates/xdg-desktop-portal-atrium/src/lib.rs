@@ -31,13 +31,12 @@
 //! services (sigil, tessera) per ADR-0020 and ADR-0021.
 //! No Wayland capture protocol is added anywhere.
 //!
-//! The process uses zbus's blocking API on the session bus and plain
-//! `std::thread` workers without an async runtime. Method dispatch runs on
-//! zbus's internal
-//! executor; the compositor IPC round-trip (which blocks for up to one frame)
-//! happens on a dedicated capture worker so a slow capture never stalls the
-//! bus, and every screencast runs its own PipeWire main loop on a dedicated
-//! cast thread.
+//! The process drives zbus 6 connections from dedicated driver threads via
+//! `zbus::block_on` (ADR-0029) and runs per-interface work on supervised
+//! `std::thread` workers without a shared async runtime. The compositor IPC
+//! round-trip (which blocks for up to one frame) happens on dedicated worker
+//! tasks so a slow capture never stalls the bus, and every screencast runs its
+//! own PipeWire main loop on a dedicated cast thread.
 
 mod companion;
 mod fsx;
@@ -160,7 +159,7 @@ fn spawn_worker(
 }
 
 /// Watch `NameOwnerChanged` and reclaim what a vanished client owned: its
-/// mode-2 screencast restore tokens, and its ScreenCast sessions.
+/// mode-1 in-memory screencast restore tokens, and its ScreenCast sessions.
 ///
 /// Sessions must be reclaimed here and not only through `Session.Close`: a
 /// client that crashes never sends `Close`, and its session would otherwise
@@ -404,6 +403,23 @@ pub fn run() -> Result<(), PortalError> {
                         sessions: sessions__,
                         jobs: cast_jobs__,
                         callers: Arc::clone(&callers__),
+                    },
+                )
+                .await
+        })
+    })?;
+    let perm_sessions = Arc::clone(&sessions);
+    let perm_store = Arc::clone(&restore_store);
+    let perm_jobs = cast_jobs.clone();
+    driver.call(move |conn| {
+        atrium_portal_request::block_on(async move {
+            conn.object_server()
+                .at(
+                    screencast::PERMISSIONS_PATH,
+                    screencast::ScreenCastPermissionsIface {
+                        sessions: perm_sessions,
+                        restore_store: perm_store,
+                        jobs: perm_jobs,
                     },
                 )
                 .await
@@ -660,7 +676,7 @@ pub fn run() -> Result<(), PortalError> {
         })
     })?;
 
-    // Mode-2 restore tokens live exactly as long as the caller's bus
+    // Mode-1 restore tokens live exactly as long as the caller's bus
     // connection, and a ScreenCast session must not outlive it either: reclaim
     // both when the owning unique name vanishes.
     spawn_restore_watcher(
@@ -827,6 +843,10 @@ mod integration_metadata_tests {
 
     #[test]
     fn atrium_is_the_sole_backend_without_a_gtk_fallback() {
+        assert_eq!(
+            TESSERA_PORTALS_CONF, ATRIUM_PORTALS_CONF,
+            "tessera-portals.conf and atrium-portals.conf must stay identical"
+        );
         for conf in [TESSERA_PORTALS_CONF, ATRIUM_PORTALS_CONF] {
             assert!(
                 conf.lines().any(|line| line == "default=atrium"),

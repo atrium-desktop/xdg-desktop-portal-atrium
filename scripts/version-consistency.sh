@@ -63,6 +63,13 @@ check_doc_protocol() {
 check_doc_protocol "$repo/README.md"
 check_doc_protocol "$repo/docs/reference/compatibility.md"
 
+if ! grep -q "asks for protocol $proto (\`PROTOCOL_VERSION\`)" "$repo/docs/reference/ipc-wire-protocol.md"; then
+    fail "docs/reference/ipc-wire-protocol.md does not state 'asks for protocol $proto (\`PROTOCOL_VERSION\`)'"
+fi
+if ! grep -q "protocol version $proto (negotiating down to $proto_min)" "$repo/crates/atrium-portal-ipc/README.md"; then
+    fail "crates/atrium-portal-ipc/README.md does not state 'protocol version $proto (negotiating down to $proto_min)'"
+fi
+
 # Any *older* protocol offered as the current one is stale prose.
 for f in "$repo/README.md" "$repo/docs/reference/compatibility.md"; do
     if grep -q 'narrow projection of Tessera IPC (protocol [0-9]*' "$f"; then

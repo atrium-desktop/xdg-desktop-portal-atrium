@@ -247,47 +247,32 @@ pub(crate) fn capture_worker(
     socket: std::path::PathBuf,
 ) {
     const MAX_ACTIVE_CAPTURES: usize = 32;
-    struct ActiveGuard(Arc<std::sync::atomic::AtomicUsize>);
-    impl Drop for ActiveGuard {
-        fn drop(&mut self) {
-            self.0.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
-        }
-    }
-    let active = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let pool = atrium_portal_request::worker::ActivePool::new(MAX_ACTIVE_CAPTURES);
     while let Ok(job) = rx.recv() {
-        if active.fetch_add(1, std::sync::atomic::Ordering::AcqRel) >= MAX_ACTIVE_CAPTURES {
-            active.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
-            log::warn!("portal: refusing capture request: concurrency limit reached");
-            let reply = match &job {
-                CaptureJob::Screenshot { reply, .. } | CaptureJob::PickColor { reply, .. } => reply,
-            };
-            let _ = reply.send_blocking((2, HashMap::new()));
-            continue;
-        }
         let task_tracker = Arc::clone(&tracker);
         let task_socket = socket.clone();
-        let active_guard = ActiveGuard(Arc::clone(&active));
-        let spawn_failure_reply = match &job {
+        let failure_reply = match &job {
             CaptureJob::Screenshot { reply, .. } | CaptureJob::PickColor { reply, .. } => {
                 reply.clone()
             }
         };
-        if let Err(error) = std::thread::Builder::new()
-            .name("atrium-portal-capture-task".to_owned())
-            .spawn(move || {
-                let _active = active_guard;
-                let mut capture = PortalCapture::new(task_socket);
-                let result = run_job(&mut capture, &task_tracker, &job);
-                let reply = match &job {
-                    CaptureJob::Screenshot { reply, .. } | CaptureJob::PickColor { reply, .. } => {
-                        reply
-                    }
-                };
-                let _ = reply.send_blocking(result);
-            })
-        {
-            log::error!("portal: could not spawn capture task: {error}");
-            let _ = spawn_failure_reply.send_blocking((2, HashMap::new()));
+        match pool.try_spawn("atrium-portal-capture-task", move || {
+            let mut capture = PortalCapture::new(task_socket);
+            let result = run_job(&mut capture, &task_tracker, &job);
+            let reply = match &job {
+                CaptureJob::Screenshot { reply, .. } | CaptureJob::PickColor { reply, .. } => reply,
+            };
+            let _ = reply.send_blocking(result);
+        }) {
+            Ok(()) => {}
+            Err(atrium_portal_request::worker::SpawnError::Busy) => {
+                log::warn!("portal: refusing capture request: concurrency limit reached");
+                let _ = failure_reply.send_blocking((2, HashMap::new()));
+            }
+            Err(atrium_portal_request::worker::SpawnError::Io(error)) => {
+                log::error!("portal: could not spawn capture task: {error}");
+                let _ = failure_reply.send_blocking((2, HashMap::new()));
+            }
         }
     }
 }
@@ -342,7 +327,10 @@ fn run_job(
                     format!("Allow {app_id} to capture the current monitor?"),
                     Some("Capture".to_string()),
                 ) {
-                    Ok(atrium_portal_ipc::ConfirmPickResult::Confirmed) => {}
+                    Ok(
+                        atrium_portal_ipc::ConfirmPickResult::Confirmed
+                        | atrium_portal_ipc::ConfirmPickResult::ConfirmedAndRemember,
+                    ) => {}
                     Ok(atrium_portal_ipc::ConfirmPickResult::Cancelled) => {
                         return (1, HashMap::new());
                     }

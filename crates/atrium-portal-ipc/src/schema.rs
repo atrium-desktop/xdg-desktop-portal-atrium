@@ -1,4 +1,4 @@
-//! Portal-owned projection of Tessera IPC protocol version 32.
+//! Portal-owned projection of Tessera IPC protocol version 46.
 //!
 //! Only compositor-owned portal resources belong here. The wire types are
 //! implemented independently from the compositor's Rust model so an internal
@@ -13,12 +13,14 @@ use serde::{Deserialize, Serialize};
 /// compositor is older (version-gated features, such as dmabuf slot
 /// streaming at 25, the protocol-29 additions — output enumeration,
 /// per-output stream targets, the stream cursor mode, and the
-/// `StreamGeometryChanged` event — and the protocol-32 additions —
+/// `StreamGeometryChanged` event — the protocol-32 additions —
 /// session-scoped virtual extend outputs, in-place stream renegotiation, and
-/// `OutputInfo::kind` — key off the negotiated version).
-/// Protocol 26 (`CaptureWindow`), 27 (`LaunchApp`, `Focus.reveal`), 28, 30,
-/// and 31 are deliberately not projected: no Portal interface needs them.
-pub const PROTOCOL_VERSION: u32 = 32;
+/// `OutputInfo::kind` — and the protocol-46 additions — workspace enumeration,
+/// workspace stream targets, and `PickConfirm.remember_label` — key off the
+/// negotiated version).
+/// Intermediate protocol versions without Portal-relevant additions are
+/// deliberately not projected.
+pub const PROTOCOL_VERSION: u32 = 46;
 /// Oldest protocol version this projection can negotiate down to.
 pub const MIN_PROTOCOL_VERSION: u32 = 24;
 pub const LOCAL_PORTAL_SCOPE: &str = "atrium-portal";
@@ -266,6 +268,9 @@ pub enum StreamTarget {
     Window {
         window: WindowId,
     },
+    Workspace {
+        workspace: WorkspaceId,
+    },
 }
 
 impl Default for StreamTarget {
@@ -296,7 +301,42 @@ pub enum StreamCursorMode {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(transparent)]
+pub struct OutputId(pub u64);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(transparent)]
 pub struct WindowId(pub u64);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct WorkspaceId(pub u64);
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkspaceEntry {
+    pub id: WorkspaceId,
+    #[serde(default)]
+    pub label: Option<String>,
+    #[serde(default)]
+    pub tiled: bool,
+    #[serde(default)]
+    pub toplevels: Vec<WindowId>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OutputSnapshot {
+    pub id: OutputId,
+    pub connector: String,
+    #[serde(default)]
+    pub current: Option<WorkspaceId>,
+    #[serde(default)]
+    pub workspaces: Vec<WorkspaceEntry>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkspaceSnapshot {
+    #[serde(default)]
+    pub outputs: Vec<OutputSnapshot>,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type")]
@@ -305,6 +345,7 @@ pub enum PickKind {
     Pixel,
     Window,
     Output,
+    Workspace,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -320,6 +361,9 @@ pub enum PickResult {
     Window {
         id: WindowId,
     },
+    Workspace {
+        id: WorkspaceId,
+    },
     /// The picked output. `connector` names it (protocol 29); older
     /// compositors report no connector, so a bare `{"type":"Output"}` still
     /// deserializes with `connector: None`.
@@ -334,6 +378,7 @@ pub enum PickResult {
 #[serde(tag = "type")]
 pub enum ConfirmPickResult {
     Confirmed,
+    ConfirmedAndRemember,
     Cancelled,
 }
 
@@ -492,6 +537,7 @@ pub(crate) enum Request {
     DestroyVirtualOutput {
         connector: String,
     },
+    GetWorkspaces,
     PickTarget {
         kind: PickKind,
     },
@@ -499,6 +545,8 @@ pub(crate) enum Request {
         title: String,
         body: String,
         accept_label: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        remember_label: Option<String>,
     },
     /// Ask the user to choose one application out of `choices` (desktop file
     /// ids) through compositor chrome (the AppChooser portal's compositor
@@ -574,6 +622,10 @@ pub(crate) enum Response {
     /// Reply to [`Request::EnumerateOutputs`] (protocol 29).
     Outputs {
         outputs: Vec<OutputInfo>,
+    },
+    /// Reply to [`Request::GetWorkspaces`].
+    Workspaces {
+        snapshot: WorkspaceSnapshot,
     },
     CaptureOutput {
         width: u32,
@@ -702,8 +754,8 @@ mod tests {
     }
 
     #[test]
-    fn hello_matches_the_v32_wire_shape() {
-        // The literal 32 pins this fixture to the v32 shape; PROTOCOL_VERSION
+    fn hello_matches_the_v46_wire_shape() {
+        // The literal 46 pins this fixture to the v46 shape; PROTOCOL_VERSION
         // must equal it.
         let request = Request::Hello {
             version: PROTOCOL_VERSION,
@@ -715,7 +767,7 @@ mod tests {
             serde_json::to_value(request).unwrap(),
             serde_json::json!({
                 "type": "Hello",
-                "version": 32,
+                "version": 46,
                 "caps": {
                     "query": true,
                     "control": false,
@@ -1000,6 +1052,7 @@ mod tests {
                     title: "Capture".into(),
                     body: "Allow capture?".into(),
                     accept_label: None,
+                    remember_label: None,
                 },
                 serde_json::json!({
                     "type": "PickConfirm",

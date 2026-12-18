@@ -2,26 +2,23 @@
 
 use serde::{Serialize, de::DeserializeOwned};
 use std::io::{self, Read, Write};
-use zeroize::Zeroize as _;
+use zeroize::Zeroizing;
 
 pub(crate) const MAX_FRAME: usize = 16 * 1024 * 1024;
 
 pub(crate) fn write_msg<W: Write, T: Serialize>(writer: &mut W, message: &T) -> io::Result<()> {
-    let mut bytes = serde_json::to_vec(message).map_err(json_error)?;
+    let bytes = Zeroizing::new(serde_json::to_vec(message).map_err(json_error)?);
     if bytes.len() > MAX_FRAME {
-        bytes.zeroize();
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             format!("frame length {} exceeds {MAX_FRAME}", bytes.len()),
         ));
     }
     let length = bytes.len() as u32;
-    let result = writer
+    writer
         .write_all(&length.to_le_bytes())
         .and_then(|()| writer.write_all(&bytes))
-        .and_then(|()| writer.flush());
-    bytes.zeroize();
-    result
+        .and_then(|()| writer.flush())
 }
 
 pub(crate) fn read_msg<R: Read, T: DeserializeOwned>(reader: &mut R) -> io::Result<T> {
@@ -34,11 +31,9 @@ pub(crate) fn read_msg<R: Read, T: DeserializeOwned>(reader: &mut R) -> io::Resu
             format!("frame length {length} exceeds {MAX_FRAME}"),
         ));
     }
-    let mut bytes = vec![0_u8; length];
+    let mut bytes = Zeroizing::new(vec![0_u8; length]);
     reader.read_exact(&mut bytes)?;
-    let result = serde_json::from_slice(&bytes).map_err(json_error);
-    bytes.zeroize();
-    result
+    serde_json::from_slice(&bytes).map_err(json_error)
 }
 
 fn json_error(error: serde_json::Error) -> io::Error {

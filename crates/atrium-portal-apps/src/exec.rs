@@ -69,7 +69,15 @@ fn hand_to_reaper(child: std::process::Child) {
             .spawn(move || {
                 let mut children: Vec<std::process::Child> = Vec::new();
                 loop {
-                    // Drain whatever arrived since the last sweep, then poll.
+                    // When idle, block on the channel so the reaper consumes
+                    // zero CPU until another child is handed off.
+                    if children.is_empty() {
+                        match receiver.recv() {
+                            Ok(child) => children.push(child),
+                            Err(_) => return,
+                        }
+                    }
+                    // Drain any additional children that arrived concurrently.
                     loop {
                         match receiver.try_recv() {
                             Ok(child) => children.push(child),
@@ -99,7 +107,9 @@ fn hand_to_reaper(child: std::process::Child) {
                             false
                         }
                     });
-                    std::thread::sleep(REAP_INTERVAL);
+                    if !children.is_empty() {
+                        std::thread::sleep(REAP_INTERVAL);
+                    }
                 }
             });
         match spawned {

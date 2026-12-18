@@ -117,4 +117,4 @@ Executable resolution order: `ATRIUM_FILE_CHOOSER_PROMPTER`, a sibling
 
 This is the repository's only out-of-process prompt. Every other prompt is a
 compositor op reached directly over the wire projection; see
-[ADR-0026](../../docs/adr/0026-prompter-process-retirement.md).
+[ADR-0026](../adr/0026-prompter-process-retirement.md).

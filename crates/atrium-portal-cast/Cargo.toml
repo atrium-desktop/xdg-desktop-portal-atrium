@@ -15,7 +15,7 @@ atrium-portal-ipc = { workspace = true }
 # workspace MSRV); no async runtime. v0_3_34 enables
 # pw_stream_trigger_process so the producer pushes compositor frames as they
 # arrive instead of letting the consumer over-read stale frames.
-pipewire = { version = "0.10", features = ["v0_3_34"] }
+pipewire = { workspace = true }
 log = { workspace = true }
 libc = { workspace = true }
 

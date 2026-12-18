@@ -6,8 +6,8 @@
 |-------------------|----------------|----------------|
 | `org.freedesktop.impl.portal.Settings` | Version 1 | Compositor-owned appearance and input settings |
 | `org.freedesktop.impl.portal.Screenshot` | Version 3 | Area target, color picking, and consent-checked legacy output capture |
-| `org.freedesktop.impl.portal.ScreenCast` | Version 6 | Monitor and (protocol 29) window sources through a source chooser plus compositor consent; per-output selection on multi-output compositors; Hidden and (protocol 29) Embedded cursor modes; `persist_mode` 1–2 restore tokens for monitor selections ([ADR-0016](../adr/0016-screencast-runtime-protocol-29.md)); stable `pipewire-serial`, 60 fps ceiling, zero-copy dmabuf delivery over the protocol-25 [slot protocol](../adr/0005-screencast-dmabuf-slot-protocol.md) with a shared-memory fallback; output geometry changes renegotiate the live stream; per-frame damage rides `SPA_META_VideoDamage` when the consumer requests it |
-| `org.freedesktop.impl.portal.Secret` | Version 1 | Stable per-application secret derived by the sigil daemon (ADR-0020); storage, unlock, and the logind session-lock boundary (ADR-0019) are sigil-owned; a locked or absent sigil daemon reports cancelled/error response codes. Retrieval runs on a supervised worker rather than in the served method, so a vault that waits for the user to type a password never stalls the other interfaces; the sigil socket read is bounded (5 minutes), after which a wedged daemon is reported as an error rather than waited on forever |
+| `org.freedesktop.impl.portal.ScreenCast` | Version 6 | Monitor, window (protocol 29), session-scoped virtual output (protocol 32, [ADR-0024](../adr/0024-protocol-32-projection.md)), and offscreen workspace (protocol 46) sources through a source chooser plus compositor consent; per-output selection on multi-output compositors; Hidden and (protocol 29) Embedded cursor modes; `persist_mode` 1 (in-memory) and `persist_mode` 2 (on-disk, revokable via `org.atrium.Portal.ScreenCastPermissions`) restore tokens ([ADR-0016](../adr/0016-screencast-runtime-protocol-29.md)); stable `pipewire-serial`, 60 fps ceiling, zero-copy dmabuf delivery over the protocol-25 [slot protocol](../adr/0005-screencast-dmabuf-slot-protocol.md) with a shared-memory fallback; output geometry changes renegotiate the live stream; per-frame damage rides `SPA_META_VideoDamage` when the consumer requests it |
+| `org.freedesktop.impl.portal.Secret` | Version 1 | Stable per-application secret derived by the sigil daemon (ADR-0020); storage, unlock, and the logind session-lock boundary (ADR-0019) are sigil-owned; a locked (when interactive unlock is unavailable) or absent sigil daemon reports error (`2`), while a user-dismissed unlock prompt reports cancelled (`1`). Retrieval runs on a supervised worker rather than in the served method, so a vault that waits for the user to type a password never stalls the other interfaces; the sigil socket read is bounded (5 minutes), after which a wedged daemon is reported as an error rather than waited on forever |
 | `org.freedesktop.impl.portal.Lockdown` | Current seven-property ABI | All properties are read-write and process-resident |
 | `org.freedesktop.impl.portal.FileChooser` | Current backend ABI | Open, save, directory, and multiple-file flows through one `arca --chooser-prompt` process per request ([ADR-0027](../adr/0027-arca-chooser-contract-crate.md)) |
 | `org.freedesktop.impl.portal.Email` | Current backend ABI | `xdg-email` handoff, attachment URI validation, activation token forwarding |
@@ -26,10 +26,17 @@ property. The backend does not add one. The Print backend serves version 3:
 its impl interface XML defines no version property, so the property reports
 the local frontend contract level it implements.
 
+The daemon also exports a same-user management interface,
+`org.atrium.Portal.ScreenCastPermissions` at
+`/org/atrium/Portal/ScreenCastPermissions` (`List`, `Revoke`, `RevokeAll`), so
+session settings tools can audit and revoke persisted ScreenCast restore grants
+(and immediately tear down any live sessions backed by them) without exposing
+raw `restore_token` secrets.
+
 ## Unserved Interfaces
 
 Every interface the routing configuration names is served natively by
-Tessera; the default route is `tessera` alone and no fallback backend is
+`xdg-desktop-portal-atrium`; the default route is `atrium` alone and no fallback backend is
 installed or required. Interfaces with no backend in this stack —
 DynamicLauncher, Camera, RemoteDesktop, GlobalShortcuts, InputCapture, USB,
 Location, and Documents — are not advertised, and the portal frontend fails
@@ -41,7 +48,7 @@ a form surface ([ADR-0026](../adr/0026-prompter-process-retirement.md)).
 
 | Component | Purpose |
 |-----------|---------|
-| Tessera IPC protocol 32 (negotiates down to 24) | Compositor settings, screenshot capture and selection, consent and application prompts, ScreenCast frames and source selection, notification delivery, and wallpaper application |
+| Tessera IPC protocol 46 (negotiates down to 24) | Compositor settings, screenshot capture and selection, consent and application prompts, ScreenCast frames and source selection, notification delivery, and wallpaper application |
 | `xdg-desktop-portal` | Public portal frontend |
 | Arca | The `FileChooser` dialog (`arca --chooser-prompt`); install it in `PATH` or set `ATRIUM_FILE_CHOOSER_PROMPTER` |
 | PipeWire and WirePlumber | ScreenCast transport and routing |
@@ -70,14 +77,16 @@ whose wire schemas are verified by the current Portal line.
 The Secret vault is owned by the sigil daemon; see the sigil documentation
 for its on-disk layout and procedures. This backend persists only:
 
-ScreenCast `persist_mode` 1 restore tokens live in
+ScreenCast `persist_mode` 2 (explicitly revokable) restore tokens live in
 `$XDG_DATA_HOME/atrium-portal/screencast-restore.json` (directory `0700`,
-file `0600`, atomic replace). Each entry binds an opaque 128-bit token to
-one application's stored monitor selection (whole desktop or one
-connector) and cursor mode. Delete the file to revoke every persisted
-selection. `persist_mode` 2 tokens are process-resident and never touch
-the disk; they vanish when the owning application's bus connection
-closes.
+file `0600`, atomic replace). Each entry binds an opaque 128-bit token and
+public `grant_id` to one application's stored monitor (whole desktop or one
+connector) or workspace selection and cursor mode; window selections are never
+persisted to disk. Revoke individual grants or all grants through
+`org.atrium.Portal.ScreenCastPermissions`, or delete the file to revoke every
+persisted selection. `persist_mode` 1 (application-lifetime) tokens are
+process-resident and never touch the disk; they vanish when the owning
+application's bus connection closes.
 
 The production per-application derivation differs from the shared secret
 returned by the pre-production `v0.0.1` implementation. The first production
