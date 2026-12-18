@@ -15,6 +15,47 @@ All notable changes to this project are documented in this file.
 
 ## [Unreleased]
 
+## [0.0.42] - 2026-12-18
+
+### Added
+
+- **Tessera IPC protocol 46 projection** (`GetWorkspaces`,
+  `StreamTarget::Workspace`, and `PickConfirm.remember_label` /
+  `ConfirmedAndRemember`), negotiating down to protocol 24.
+- **`org.atrium.Portal.ScreenCastPermissions`** at
+  `/org/atrium/Portal/ScreenCastPermissions` (`List`, `Revoke`, `RevokeAll`)
+  for auditing and revoking persisted ScreenCast restore grants without
+  exposing raw `restore_token` secrets, immediately tearing down live
+  sessions backed by revoked tokens.
+
+### Fixed
+
+- **ScreenCast persistence semantics**: `persist_mode` 1 is now strictly
+  in-memory per bus-owner lifetime and `persist_mode` 2 persists revokable
+  monitor/workspace grants on disk (never windows).
+- **Secret locked response code & `EINTR` handling**: a locked sigil vault
+  when interactive unlock is unavailable now surfaces as portal error (`2`),
+  while user-dismissed unlock remains cancelled (`1`); `write_secret` now
+  retries `poll(2)` on `EINTR` within its deadline.
+- **Inhibit, Notification, and IPC hardening**: exported `InhibitRequestIface`
+  before acquiring the logind lock fd (preventing fd leaks and enabling
+  `early_closes`), made `Notification` global cap enforcement atomic, fixed
+  `strip_markup` handling of bare `&` characters, logged
+  `ScreenCastPermissions` close-dispatch errors, and wrapped IPC codec
+  buffers in `Zeroizing`.
+
+### Changed
+
+- Consolidated bounded worker fanout into `atrium_portal_request::worker::ActivePool`,
+  deduplicated compositor scoped-lease handshakes and atomic file writes,
+  eliminated idle polling in child reaper threads, removed the `open_uri` →
+  `app_chooser` sibling-interface import, and replaced `unsafe` `gettid` in
+  `Driver` with `OnceLock<ThreadId>`.
+- Converged all reference, developer, security, and crate documentation to
+  protocol 46 and current runtime contracts, added
+  `crates/atrium-portal-cast/README.md`, and extended
+  `scripts/version-consistency.sh`.
+
 ## [0.0.41] - 2026-12-11
 
 ### Fixed
@@ -1280,7 +1321,8 @@ All notable changes to this project are documented in this file.
 - Declared compatibility with Aegis `v0.0.9` through exact tagged Cargo
   dependencies.
 
-[Unreleased]: https://github.com/atrium-desktop/xdg-desktop-portal-atrium/compare/v0.0.41...HEAD
+[Unreleased]: https://github.com/atrium-desktop/xdg-desktop-portal-atrium/compare/v0.0.42...HEAD
+[0.0.42]: https://github.com/atrium-desktop/xdg-desktop-portal-atrium/compare/v0.0.41...v0.0.42
 [0.0.41]: https://github.com/atrium-desktop/xdg-desktop-portal-atrium/compare/v0.0.40...v0.0.41
 [0.0.40]: https://github.com/atrium-desktop/xdg-desktop-portal-atrium/compare/v0.0.39...v0.0.40
 [0.0.39]: https://github.com/atrium-desktop/xdg-desktop-portal-atrium/compare/v0.0.38...v0.0.39
