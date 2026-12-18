@@ -1883,7 +1883,23 @@ fn screencast_persist_restore_round_trip() {
     assert_eq!(code, 0, "Start: {results:?}");
     let persist_mode = u32::try_from(results["persist_mode"].clone()).expect("persist_mode");
     assert_eq!(persist_mode, 2);
-    let token = String::try_from(results["restore_token"].clone()).expect("restore_token");
+    let restore_data = results
+        .get("restore_data")
+        .expect("restore_data (suv)")
+        .clone();
+    assert_eq!(restore_data.value_signature().to_string(), "(suv)");
+    let token = match &*restore_data {
+        Variant::Structure(s) => match s.fields() {
+            [Variant::Str(v), Variant::U32(1), Variant::Variant(inner)] if v.as_str() == "ATRIUM" => {
+                match inner.as_ref() {
+                    Variant::Str(t) => t.to_string(),
+                    other => panic!("unexpected restore_data inner: {other:?}"),
+                }
+            }
+            other => panic!("unexpected restore_data fields: {other:?}"),
+        },
+        other => panic!("unexpected restore_data variant: {other:?}"),
+    };
     assert_eq!(token.len(), 32);
     assert!(
         env.data_dir
@@ -1892,7 +1908,7 @@ fn screencast_persist_restore_round_trip() {
         "the mode-2 token store landed under XDG_DATA_HOME"
     );
 
-    // A later session presenting the token skips every dialog.
+    // A later session presenting `restore_data` skips every dialog.
     let restored_path = create_session(&env.conn, "persist2");
     let code = select_sources(
         &env.conn,
@@ -1901,7 +1917,7 @@ fn screencast_persist_restore_round_trip() {
         HashMap::from([
             ("types".to_string(), Variant::from(1_u32)),
             ("persist_mode".to_string(), Variant::from(2_u32)),
-            ("restore_token".to_string(), Variant::from(token.clone())),
+            ("restore_data".to_string(), restore_data.clone().into()),
         ]),
     );
     assert_eq!(code, 0);
@@ -1919,8 +1935,11 @@ fn screencast_persist_restore_round_trip() {
     assert_eq!(code, 0, "Start: {results:?}");
     let persist_mode = u32::try_from(results["persist_mode"].clone()).expect("persist_mode");
     assert_eq!(persist_mode, 2);
-    let restored_token = String::try_from(results["restore_token"].clone()).expect("restore_token");
-    assert_eq!(restored_token, token, "the token is re-issued unchanged");
+    assert_eq!(
+        results.get("restore_data"),
+        Some(&restore_data),
+        "restore_data is re-issued unchanged"
+    );
 
     // Management D-Bus interface lists the grant without exposing the token
     // and revoking it removes the grant.
@@ -1986,7 +2005,7 @@ fn screencast_persist_requires_explicit_remember_opt_in() {
     assert_eq!(code, 0, "Start: {results:?}");
     let persist_mode = u32::try_from(results["persist_mode"].clone()).expect("persist_mode");
     assert_eq!(persist_mode, 0);
-    assert!(!results.contains_key("restore_token"));
+    assert!(!results.contains_key("restore_data"));
 }
 
 /// A compositor geometry change restarts the stream with the same target,
@@ -2317,4 +2336,293 @@ fn screencast_continuous_cadence_and_pts_headers() {
             "frame content must match sequence"
         );
     }
+}
+
+/// End-to-end verification through the real `xdg-desktop-portal` frontend:
+/// an application calling `org.freedesktop.portal.ScreenCast` with
+/// `persist_mode = 2` receives a frontend `restore_token` translated from our
+/// backend `restore_data` (`(suv)`), and a second session presenting that
+/// `restore_token` restores the selection with zero target-picker and zero
+/// confirmation prompts.
+#[test]
+fn screencast_public_frontend_persist_and_restore_round_trip() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let Some(bus) = private_bus() else {
+        eprintln!("public frontend screencast test: no dbus-daemon, skipping");
+        return;
+    };
+    let Some(frontend) = common::frontend_binary() else {
+        eprintln!("public frontend screencast test: no xdg-desktop-portal binary, skipping");
+        return;
+    };
+    let perm_store_bin = std::path::Path::new("/usr/libexec/xdg-permission-store");
+    if !perm_store_bin.is_file() {
+        eprintln!("public frontend screencast test: no xdg-permission-store binary, skipping");
+        return;
+    }
+    let conn = bus.connect();
+
+    let root = temp_dir("cast-frontend-persist");
+    let backend_data = root.join("backend-data");
+    let frontend_data = root.join("frontend-data");
+    let portal_data = root.join("portal-data");
+    let config_home = root.join("config");
+    let runtime_dir = root.join("runtime");
+    let portal_dir = portal_data.join("xdg-desktop-portal/portals");
+    let config_dir = config_home.join("xdg-desktop-portal");
+    for directory in [
+        &backend_data,
+        &frontend_data,
+        &runtime_dir,
+        &portal_dir,
+        &config_dir,
+    ] {
+        std::fs::create_dir_all(directory).expect("create frontend fixture directory");
+    }
+    std::fs::set_permissions(&runtime_dir, std::fs::Permissions::from_mode(0o700))
+        .expect("secure PipeWire runtime directory");
+    let Some(_stack) = spawn_pipewire_stack(bus.address(), &runtime_dir) else {
+        std::fs::remove_dir_all(root).ok();
+        return;
+    };
+
+    let mut perm_store_cmd = std::process::Command::new(perm_store_bin);
+    perm_store_cmd
+        .env("DBUS_SESSION_BUS_ADDRESS", bus.address())
+        .env("XDG_DATA_HOME", &frontend_data)
+        .env("XDG_RUNTIME_DIR", &runtime_dir)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    let _perm_store = KillOnDrop(perm_store_cmd.spawn().expect("spawn xdg-permission-store"));
+    wait_for_name(&conn, "org.freedesktop.impl.portal.PermissionStore");
+
+    let doc_portal_bin = std::path::Path::new("/usr/libexec/xdg-document-portal");
+    let _doc_portal = if doc_portal_bin.is_file() {
+        let mut cmd = std::process::Command::new(doc_portal_bin);
+        cmd.env("DBUS_SESSION_BUS_ADDRESS", bus.address())
+            .env("XDG_DATA_HOME", &frontend_data)
+            .env("XDG_RUNTIME_DIR", &runtime_dir)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        let guard = KillOnDrop(cmd.spawn().expect("spawn xdg-document-portal"));
+        wait_for_name(&conn, "org.freedesktop.portal.Documents");
+        Some(guard)
+    } else {
+        None
+    };
+
+    std::fs::write(
+        portal_dir.join("atrium.portal"),
+        include_str!("../../../contrib/xdg-desktop-portal/portals/atrium.portal"),
+    )
+    .expect("stage portal metadata");
+    let routing = "[preferred]\ndefault=atrium\norg.freedesktop.impl.portal.ScreenCast=atrium\n";
+    std::fs::write(config_dir.join("tessera-portals.conf"), routing).expect("stage routing");
+    std::fs::write(config_dir.join("atrium-portals.conf"), routing).expect("stage compat routing");
+
+    let fake = Arc::new(FakeCompositor::default());
+    *fake.outputs.lock().unwrap() = two_outputs();
+    Script {
+        targets: vec![atrium_portal_ipc::PickResult::Output {
+            connector: Some("HDMI-A-1".to_owned()),
+        }],
+        confirms: vec![atrium_portal_ipc::ConfirmPickResult::ConfirmedAndRemember],
+    }
+    .apply(&fake);
+    let _server = Server::start(&runtime_dir.join("tessera.sock"), Arc::clone(&fake))
+        .expect("bind fake compositor IPC");
+
+    let backend_log = root.join("backend.log");
+    let mut backend = daemon_command(&bus, &backend_data, &runtime_dir);
+    backend.env("RUST_LOG", "debug").stderr(Stdio::from(
+        std::fs::File::create(&backend_log).expect("backend log"),
+    ));
+    let _backend = KillOnDrop(backend.spawn().expect("spawn portal daemon"));
+    wait_for_name(&conn, PORTAL);
+
+    let frontend_log = root.join("frontend.log");
+    let mut frontend_cmd = std::process::Command::new(frontend);
+    frontend_cmd
+        .arg("--verbose")
+        .env("DBUS_SESSION_BUS_ADDRESS", bus.address())
+        .env("XDG_CURRENT_DESKTOP", "tessera")
+        .env("XDG_CONFIG_HOME", &config_home)
+        .env("XDG_DATA_HOME", &frontend_data)
+        .env("XDG_DESKTOP_PORTAL_DIR", &portal_dir)
+        .env(
+            "XDG_DATA_DIRS",
+            format!("{}:/usr/local/share:/usr/share", portal_data.display()),
+        )
+        .env("XDG_RUNTIME_DIR", &runtime_dir)
+        .stdout(Stdio::null())
+        .stderr(Stdio::from(
+            std::fs::File::create(&frontend_log).expect("frontend log"),
+        ));
+    let _frontend = KillOnDrop(frontend_cmd.spawn().expect("spawn xdg-desktop-portal"));
+    if !common::wait_for_frontend(&conn) {
+        let log = std::fs::read_to_string(&frontend_log).unwrap_or_default();
+        panic!("xdg-desktop-portal frontend never appeared on bus:\n{log}");
+    }
+
+    let call_public_request =
+        |method: &str,
+         session: Option<&zbus::ObjectPath<'_>>,
+         options: HashMap<String, Variant<'_>>|
+         -> (u32, HashMap<String, zbus::OwnedVariant>) {
+            zbus::block_on(async {
+                use futures_util::StreamExt as _;
+                let rule = zbus::MatchRule::builder()
+                    .msg_type(zbus::message::Type::Signal)
+                    .interface("org.freedesktop.portal.Request")
+                    .member("Response")
+                    .build()
+                    .expect("match rule");
+                let mut stream = zbus::MessageStream::for_match_rule(
+                    rule,
+                    &conn,
+                    Some(std::num::NonZeroUsize::new(16).expect("non-zero")),
+                )
+                    .await
+                    .expect("subscribe Request.Response");
+                let reply = match (method, session) {
+                    ("CreateSession", None) => conn
+                        .call_method(
+                            Some("org.freedesktop.portal.Desktop"),
+                            "/org/freedesktop/portal/desktop",
+                            Some("org.freedesktop.portal.ScreenCast"),
+                            "CreateSession",
+                            &(options,),
+                        )
+                        .await
+                        .expect("CreateSession"),
+                    ("SelectSources", Some(session)) => conn
+                        .call_method(
+                            Some("org.freedesktop.portal.Desktop"),
+                            "/org/freedesktop/portal/desktop",
+                            Some("org.freedesktop.portal.ScreenCast"),
+                            "SelectSources",
+                            &(session, options),
+                        )
+                        .await
+                        .expect("SelectSources"),
+                    ("Start", Some(session)) => conn
+                        .call_method(
+                            Some("org.freedesktop.portal.Desktop"),
+                            "/org/freedesktop/portal/desktop",
+                            Some("org.freedesktop.portal.ScreenCast"),
+                            "Start",
+                            &(session, "", options),
+                        )
+                        .await
+                        .expect("Start"),
+                    _ => unreachable!(),
+                };
+                let handle: zbus::OwnedObjectPath =
+                    reply.body().deserialize().expect("request handle");
+                while let Some(msg) = stream.next().await {
+                    let msg = msg.expect("signal message");
+                    if msg.header().path().map(|p| p.as_str()) == Some(handle.as_str()) {
+                        return msg.body().deserialize().expect("Response body");
+                    }
+                }
+                panic!("Request.Response stream ended before reply for {method}");
+            })
+        };
+
+    // Session 1: interactive selection + remember opt-in -> frontend returns restore_token.
+    let (code, res) = call_public_request(
+        "CreateSession",
+        None,
+        HashMap::from([
+            ("handle_token".to_string(), Variant::from("pub_create_1")),
+            (
+                "session_handle_token".to_string(),
+                Variant::from("pub_sess_1"),
+            ),
+        ]),
+    );
+    assert_eq!(code, 0, "CreateSession 1: {res:?}");
+    let sess1 = zbus::ObjectPath::try_from(
+        String::try_from(res["session_handle"].clone()).expect("session_handle"),
+    )
+    .expect("valid session_handle");
+
+    let (code, res) = call_public_request(
+        "SelectSources",
+        Some(&sess1),
+        HashMap::from([
+            ("handle_token".to_string(), Variant::from("pub_select_1")),
+            ("types".to_string(), Variant::from(1_u32)),
+            ("persist_mode".to_string(), Variant::from(2_u32)),
+        ]),
+    );
+    assert_eq!(code, 0, "SelectSources 1: {res:?}");
+
+    let (code, res) = call_public_request(
+        "Start",
+        Some(&sess1),
+        HashMap::from([("handle_token".to_string(), Variant::from("pub_start_1"))]),
+    );
+    assert_eq!(code, 0, "Start 1: {res:?}");
+    let restore_token = String::try_from(
+        res.get("restore_token")
+            .expect("xdg-desktop-portal frontend must return restore_token")
+            .clone(),
+    )
+    .expect("restore_token string");
+    assert!(!restore_token.is_empty());
+    assert_eq!(fake.picks.lock().unwrap().len(), 1);
+    assert_eq!(fake.confirms.lock().unwrap().len(), 1);
+
+    // Session 2: present frontend `restore_token` -> zero dialogs!
+    let (code, res) = call_public_request(
+        "CreateSession",
+        None,
+        HashMap::from([
+            ("handle_token".to_string(), Variant::from("pub_create_2")),
+            (
+                "session_handle_token".to_string(),
+                Variant::from("pub_sess_2"),
+            ),
+        ]),
+    );
+    assert_eq!(code, 0, "CreateSession 2: {res:?}");
+    let sess2 = zbus::ObjectPath::try_from(
+        String::try_from(res["session_handle"].clone()).expect("session_handle"),
+    )
+    .expect("valid session_handle");
+
+    let (code, res) = call_public_request(
+        "SelectSources",
+        Some(&sess2),
+        HashMap::from([
+            ("handle_token".to_string(), Variant::from("pub_select_2")),
+            ("types".to_string(), Variant::from(1_u32)),
+            ("persist_mode".to_string(), Variant::from(2_u32)),
+            ("restore_token".to_string(), Variant::from(restore_token)),
+        ]),
+    );
+    assert_eq!(code, 0, "SelectSources 2: {res:?}");
+    assert_eq!(
+        fake.picks.lock().unwrap().len(),
+        1,
+        "restored session through real xdg-desktop-portal must not open target picker"
+    );
+    assert_eq!(
+        fake.confirms.lock().unwrap().len(),
+        1,
+        "restored session through real xdg-desktop-portal must not open confirm dialog"
+    );
+
+    let (code, res) = call_public_request(
+        "Start",
+        Some(&sess2),
+        HashMap::from([("handle_token".to_string(), Variant::from("pub_start_2"))]),
+    );
+    assert_eq!(code, 0, "Start 2: {res:?}");
+    assert!(
+        res.contains_key("restore_token"),
+        "restored session keeps a valid restore_token: {res:?}"
+    );
 }

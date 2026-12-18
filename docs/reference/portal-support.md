@@ -79,7 +79,9 @@ for its on-disk layout and procedures. This backend persists only:
 
 ScreenCast `persist_mode` 2 (explicitly revokable) restore tokens live in
 `$XDG_DATA_HOME/atrium-portal/screencast-restore.json` (directory `0700`,
-file `0600`, atomic replace). Each entry binds an opaque 128-bit token and
+file `0600`, atomic replace), exchanged with `xdg-desktop-portal` over the
+backend `restore_data` (`(suv)`) tuple `("ATRIUM", 1, token)`. Each entry binds
+an opaque 128-bit token and
 public `grant_id` to one application's stored monitor (whole desktop or one
 connector) or workspace selection and cursor mode; window selections are never
 persisted to disk. Revoke individual grants or all grants through

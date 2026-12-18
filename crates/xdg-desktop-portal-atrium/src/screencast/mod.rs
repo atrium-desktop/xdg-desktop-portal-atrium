@@ -61,6 +61,10 @@ use session::SessionIface;
 
 /// Minimum compositor protocol supporting offscreen workspace streaming.
 const WORKSPACE_PROTOCOL: u32 = 45;
+/// Vendor tag and schema version for `org.freedesktop.impl.portal.ScreenCast`
+/// `restore_data` (`(suv)`) payloads.
+const RESTORE_DATA_VENDOR: &str = "ATRIUM";
+const RESTORE_DATA_VERSION: u32 = 1;
 
 const SESSION_IFACE: &str = "org.freedesktop.impl.portal.Session";
 
@@ -133,10 +137,7 @@ pub(crate) fn parse_select_options(options: &HashMap<String, Variant<'_>>) -> Se
         .get("persist_mode")
         .and_then(|value| u32::try_from(value).ok())
         .unwrap_or(0);
-    let restore_token = options
-        .get("restore_token")
-        .and_then(|value| String::try_from(value).ok())
-        .filter(|token| !token.is_empty());
+    let restore_token = options.get("restore_data").and_then(parse_restore_data);
     SelectOptions {
         source_types,
         cursor_mode,
@@ -590,13 +591,11 @@ fn select_sources(
         return 2;
     }
 
-    // A valid restore token skips every dialog: the stored selection is
+    // Valid `restore_data` skips every dialog: the stored selection is
     // restored as-is and the token stays valid. Anything else — an unknown,
-    // mismatched, or unservable token — fails closed to the normal
-    // interactive Vista flow, as the contract permits.
-    if options.persist_mode > PERSIST_MODE_NONE
-        && let Some(token) = options.restore_token.as_deref()
-    {
+    // foreign-vendor, mismatched, or unservable token — fails closed to the
+    // normal interactive Vista flow, as the contract permits.
+    if let Some(token) = options.restore_token.as_deref() {
         let outputs = enumerate_outputs(picker, protocol);
         let workspaces = fetch_workspaces(picker);
         let servable = |source: &StoredSource| {
@@ -610,6 +609,8 @@ fn select_sources(
         if let Some((mode, selection)) = restored
             && let Some(source) = resolve_stored_source(&selection.source, workspaces.as_ref())
         {
+            let grant = (options.persist_mode > PERSIST_MODE_NONE)
+                .then(|| (mode.min(options.persist_mode), token.to_string()));
             log::info!("portal: SelectSources for '{app_id}' restored a persisted selection");
             return mark_selected(
                 tracker,
@@ -619,8 +620,8 @@ fn select_sources(
                 app_id,
                 source,
                 selection.cursor_mode,
-                mode,
-                Some((mode, token.to_string())),
+                options.persist_mode,
+                grant,
             );
         }
     }
@@ -1078,10 +1079,13 @@ fn start_cast(
                 ),
             )]);
             match &selection.persist_grant {
-                // A granted or restored token is reported with its mode.
+                // A granted or restored token is reported as `restore_data`
+                // (`(suv)`) per `org.freedesktop.impl.portal.ScreenCast` v4+;
+                // `xdg-desktop-portal` stores it and hands the app an opaque
+                // `restore_token` string.
                 Some((mode, token)) => {
                     results.insert("persist_mode".to_string(), Variant::from(*mode));
-                    results.insert("restore_token".to_string(), Variant::from(token.clone()));
+                    results.insert("restore_data".to_string(), restore_data_value(token));
                 }
                 // Omitting this would make the frontend assume the
                 // requested nonzero mode was granted. Report the safe
@@ -1244,9 +1248,69 @@ fn streams_value(
     Variant::Array(streams)
 }
 
+/// Encode a backend restore token into the freedesktop
+/// `org.freedesktop.impl.portal.ScreenCast` `restore_data` (`(suv)`) tuple.
+fn restore_data_value(token: &str) -> Variant<'static> {
+    let structure = StructureBuilder::new()
+        .append_field(Variant::from(RESTORE_DATA_VENDOR.to_string()))
+        .append_field(Variant::U32(RESTORE_DATA_VERSION))
+        .append_field(Variant::Variant(Box::new(Variant::from(token.to_string()))))
+        .build()
+        .expect("non-empty restore_data structure");
+    Variant::Structure(structure)
+}
+
+/// Extract an Atrium restore token from a `restore_data` (`(suv)`) variant.
+/// Foreign vendors, unknown versions, or malformed payloads fail closed to
+/// `None`.
+fn parse_restore_data(value: &Variant<'_>) -> Option<String> {
+    let value = match value {
+        Variant::Variant(inner) => inner.as_ref(),
+        other => other,
+    };
+    let Variant::Structure(structure) = value else {
+        return None;
+    };
+    let [
+        Variant::Str(vendor),
+        Variant::U32(version),
+        Variant::Variant(inner),
+    ] = structure.fields()
+    else {
+        return None;
+    };
+    if vendor.as_str() != RESTORE_DATA_VENDOR || *version != RESTORE_DATA_VERSION {
+        return None;
+    }
+    let Variant::Str(token) = inner.as_ref() else {
+        return None;
+    };
+    (!token.is_empty()).then(|| token.to_string())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn restore_data_encodes_as_suv_and_rejects_foreign_vendors() {
+        let encoded = restore_data_value("0123456789abcdef0123456789abcdef");
+        assert_eq!(encoded.value_signature().to_string(), "(suv)");
+        assert_eq!(
+            parse_restore_data(&encoded).as_deref(),
+            Some("0123456789abcdef0123456789abcdef")
+        );
+
+        let foreign = Variant::Structure(
+            StructureBuilder::new()
+                .append_field(Variant::from("GNOME".to_string()))
+                .append_field(Variant::U32(1))
+                .append_field(Variant::Variant(Box::new(Variant::from("abc".to_string()))))
+                .build()
+                .unwrap(),
+        );
+        assert_eq!(parse_restore_data(&foreign), None);
+    }
 
     #[test]
     fn a_slow_teardown_neither_holds_the_dispatcher_nor_races_a_duplicate_close() {
@@ -1418,18 +1482,18 @@ mod tests {
     }
 
     #[test]
-    fn restore_token_is_parsed_and_empty_tokens_ignored() {
+    fn restore_data_is_parsed_and_empty_tokens_ignored() {
         let parsed = parse_select_options(&options(&[(
-            "restore_token",
-            Variant::from("0123456789abcdef0123456789abcdef"),
+            "restore_data",
+            restore_data_value("0123456789abcdef0123456789abcdef"),
         )]));
         assert_eq!(
             parsed.restore_token.as_deref(),
             Some("0123456789abcdef0123456789abcdef")
         );
-        let parsed = parse_select_options(&options(&[("restore_token", Variant::from(""))]));
+        let parsed = parse_select_options(&options(&[("restore_data", restore_data_value(""))]));
         assert_eq!(parsed.restore_token, None);
-        let parsed = parse_select_options(&options(&[("restore_token", Variant::from(7u32))]));
+        let parsed = parse_select_options(&options(&[("restore_data", Variant::from(7u32))]));
         assert_eq!(parsed.restore_token, None);
     }
 
