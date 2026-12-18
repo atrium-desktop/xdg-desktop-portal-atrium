@@ -15,6 +15,19 @@ All notable changes to this project are documented in this file.
 
 ## [Unreleased]
 
+## [0.0.43] - 2026-12-18
+
+### Fixed
+
+- **ScreenCast backend `restore_data` (`(suv)`) contract**: `SelectSources`
+  and `Start` now exchange persisted restore tokens with `xdg-desktop-portal`
+  using the freedesktop `org.freedesktop.impl.portal.ScreenCast` v4+
+  `restore_data` tuple `("ATRIUM", 1, token)` instead of raw `restore_token`
+  strings. Foreign vendors, unknown versions, and malformed payloads fail
+  closed to interactive selection; restoring with `persist_mode` 0 skips
+  dialogs without re-issuing a grant, and restored grants are capped to
+  `mode.min(persist_mode)`.
+
 ## [0.0.42] - 2026-12-18
 
 ### Added
@@ -1321,7 +1334,8 @@ All notable changes to this project are documented in this file.
 - Declared compatibility with Aegis `v0.0.9` through exact tagged Cargo
   dependencies.
 
-[Unreleased]: https://github.com/atrium-desktop/xdg-desktop-portal-atrium/compare/v0.0.42...HEAD
+[Unreleased]: https://github.com/atrium-desktop/xdg-desktop-portal-atrium/compare/v0.0.43...HEAD
+[0.0.43]: https://github.com/atrium-desktop/xdg-desktop-portal-atrium/compare/v0.0.42...v0.0.43
 [0.0.42]: https://github.com/atrium-desktop/xdg-desktop-portal-atrium/compare/v0.0.41...v0.0.42
 [0.0.41]: https://github.com/atrium-desktop/xdg-desktop-portal-atrium/compare/v0.0.40...v0.0.41
 [0.0.40]: https://github.com/atrium-desktop/xdg-desktop-portal-atrium/compare/v0.0.39...v0.0.40
